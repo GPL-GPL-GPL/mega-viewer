@@ -5,6 +5,17 @@
   background: var(--color-bg-0);
 }
 
+/* In presentation mode the shell itself becomes the black stage so even the
+   tiny canvas padding gap around the center section reads as letterboxing
+   rather than a contrasting frame. */
+.shellPresent {
+  background: #000;
+}
+
+.shellPresent .center {
+  padding: 0;
+}
+
 .topbar {
   display: flex;
   align-items: center;

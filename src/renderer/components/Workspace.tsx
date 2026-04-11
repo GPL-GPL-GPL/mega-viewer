@@ -9,6 +9,7 @@ import type { Layout } from '@shared/types'
 export default function Workspace(): JSX.Element {
   const email = useAppStore((s) => s.auth.email)
   const windows = useAppStore((s) => s.windows)
+  const presentation = useAppStore((s) => s.presentation)
   const setAuth = useAppStore((s) => s.setAuth)
   const replaceAll = useAppStore((s) => s.replaceAll)
 
@@ -35,22 +36,26 @@ export default function Workspace(): JSX.Element {
   }, [setAuth, replaceAll])
 
   return (
-    <div className={styles.shell}>
-      <header className={styles.topbar}>
-        <div className={styles.brand}>Mega Viewer</div>
-        <PresetsBar />
-        <div className={styles.spacer} />
-        <div className={styles.account}>
-          <span className={styles.email}>{email}</span>
-          <button className={styles.logout} onClick={onLogout}>
-            sign out
-          </button>
-        </div>
-      </header>
+    <div className={`${styles.shell} ${presentation ? styles.shellPresent : ''}`}>
+      {!presentation && (
+        <header className={styles.topbar}>
+          <div className={styles.brand}>Mega Viewer</div>
+          <PresetsBar />
+          <div className={styles.spacer} />
+          <div className={styles.account}>
+            <span className={styles.email}>{email}</span>
+            <button className={styles.logout} onClick={onLogout}>
+              sign out
+            </button>
+          </div>
+        </header>
+      )}
       <main className={styles.main}>
-        <aside className={styles.sidebar}>
-          <FileTree />
-        </aside>
+        {!presentation && (
+          <aside className={styles.sidebar}>
+            <FileTree />
+          </aside>
+        )}
         <section className={styles.center}>
           <WindowWorkspace />
         </section>

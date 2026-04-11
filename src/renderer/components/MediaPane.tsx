@@ -94,6 +94,8 @@ export default function MediaPane({ assignment, onAssign }: Props): JSX.Element 
           className={styles.media}
           src={url}
           controls
+          loop
+          playsInline
           preload="metadata"
           onError={() => setError('video element failed to load')}
         >

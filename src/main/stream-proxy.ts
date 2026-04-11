@@ -1,5 +1,6 @@
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
 import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto'
+import { pipeline } from 'node:stream'
 import { URL } from 'node:url'
 import { getLogger, logError } from './logger'
 import { getMegaClient } from './mega-client'
@@ -19,6 +20,27 @@ import { getMegaClient } from './mega-client'
 interface StreamEntry {
   megaNodeId: string
   issuedAt: number
+}
+
+// HTML5 video elements routinely abort range requests to probe file length
+// and to seek. Node surfaces that as one of a small set of stream errors,
+// and megajs throws a raw "Cannot call write after a stream was destroyed"
+// when its internal decrypt pipeline loses its downstream mid-chunk. None
+// of these are bugs — they just mean the client went away.
+const BENIGN_ERROR_CODES = new Set([
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'ERR_STREAM_DESTROYED',
+  'ERR_STREAM_WRITE_AFTER_END',
+  'ECONNRESET',
+  'EPIPE'
+])
+
+function isBenignDisconnect(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const code = (err as NodeJS.ErrnoException).code
+  if (code && BENIGN_ERROR_CODES.has(code)) return true
+  const msg = (err as Error).message ?? ''
+  return msg.includes('write after a stream was destroyed')
 }
 
 export class StreamProxy {
@@ -169,22 +191,25 @@ export class StreamProxy {
       }
 
       const stream = mega.openStream(entry.megaNodeId, { start, end })
-      let clientGone = false
-      req.on('close', () => {
-        clientGone = true
-        stream.destroy()
-      })
-      stream.on('error', (err) => {
-        logError('stream-proxy: stream error', err, { opaqueId })
-        if (!clientGone && !res.writableEnded) {
-          try {
-            res.destroy(err as Error)
-          } catch {
-            /* noop */
-          }
+
+      // pipeline() handles destroying both sides in either direction: if the
+      // client (<video> element) aborts its range request mid-flight, pipeline
+      // destroys the mega stream; if the mega stream errors, pipeline destroys
+      // the response. Without this, megajs's internal decrypt pipeline keeps
+      // pushing buffered chunks into a dead response and throws.
+      pipeline(stream, res, (err) => {
+        if (!err) return
+        if (isBenignDisconnect(err)) {
+          // HTML5 video probes and seeks by opening and aborting lots of range
+          // requests. Logging each one at error level is just noise.
+          getLogger().debug(
+            { opaqueId, code: (err as NodeJS.ErrnoException).code, msg: err.message },
+            'stream-proxy: client disconnected mid-stream'
+          )
+          return
         }
+        logError('stream-proxy: pipeline error', err, { opaqueId })
       })
-      stream.pipe(res)
     } catch (err) {
       logError('stream-proxy: handler crashed', err)
       if (!res.writableEnded) {

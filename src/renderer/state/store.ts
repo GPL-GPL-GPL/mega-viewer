@@ -13,6 +13,10 @@ export interface AppState {
   // Monotonic counters so each new window gets a fresh id and a sensible z.
   nextId: number
   topZ: number
+  // Presentation mode: hides the topbar, sidebar, and window title bars so
+  // only the media (in its bezel-like window frame) is visible. Usually
+  // paired with canvas fullscreen.
+  presentation: boolean
 
   // actions
   setAuth: (patch: Partial<AppState['auth']>) => void
@@ -23,6 +27,7 @@ export interface AppState {
   clearAssignment: (id: string) => void
   focusWindow: (id: string) => void
   replaceAll: (windows: WindowDescriptor[]) => void
+  setPresentation: (value: boolean) => void
 }
 
 // Helper: cascade new windows so they don't all spawn on top of each other.
@@ -41,6 +46,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   windows: [],
   nextId: 1,
   topZ: 1,
+  presentation: false,
 
   setAuth: (patch) => set((s) => ({ auth: { ...s.auth, ...patch } })),
 
@@ -106,5 +112,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return isNaN(n) ? acc : Math.max(acc, n)
     }, 0)
     set({ windows, topZ: maxZ, nextId: maxId + 1 })
-  }
+  },
+
+  setPresentation: (value) => set({ presentation: value })
 }))
