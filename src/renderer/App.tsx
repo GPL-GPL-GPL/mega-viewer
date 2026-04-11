@@ -21,7 +21,7 @@ export default function App(): JSX.Element {
           try {
             const last = await window.api.layouts.loadLastSession()
             if (last) {
-              replaceAll(last.mosaic as never, last.panes)
+              replaceAll(last.windows ?? [])
             }
           } catch (err) {
             window.api.log.error('failed to load last session', { err: String(err) })

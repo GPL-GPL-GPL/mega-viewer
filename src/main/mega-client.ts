@@ -187,11 +187,20 @@ export class MegaClient {
 
   // Recursive walk to pre-index every visible node's id so we can open
   // files by id later without asking the user to walk the tree first.
-  private indexTree(root: MegaFileNode): void {
+  //
+  // Defensive: megajs may give us a root that is null/undefined when a
+  // session restore lands before the tree is hydrated, and any child slot
+  // can be missing. We skip empties rather than crash.
+  private indexTree(root: MegaFileNode | undefined | null): void {
     this.nodeIndex.clear()
-    const stack: MegaFileNode[] = [root]
+    if (!root) {
+      getLogger().warn('mega: indexTree called with empty root')
+      return
+    }
+    const stack: (MegaFileNode | undefined | null)[] = [root]
     while (stack.length) {
-      const n = stack.pop()!
+      const n = stack.pop()
+      if (!n) continue
       if (n.nodeId) this.nodeIndex.set(n.nodeId, n)
       if (n.children) for (const c of n.children) stack.push(c)
     }

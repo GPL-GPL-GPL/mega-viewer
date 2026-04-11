@@ -21,7 +21,7 @@ export interface LoginResult {
   error?: string
 }
 
-// Mosaic layout tree is stored as-is (opaque). Pane assignments live alongside it.
+// Assignment = what file a window is currently showing.
 export interface PaneAssignment {
   megaNodeId: string
   name: string
@@ -29,10 +29,20 @@ export interface PaneAssignment {
   mimeType?: string
 }
 
+// A draggable/resizable window. Free-positioned inside the workspace.
+export interface WindowDescriptor {
+  id: string
+  x: number
+  y: number
+  width: number
+  height: number
+  zIndex: number
+  assignment?: PaneAssignment
+}
+
 export interface Layout {
   name: string
-  mosaic: unknown // react-mosaic MosaicNode — opaque JSON
-  panes: Record<string, PaneAssignment>
+  windows: WindowDescriptor[]
   savedAt: number
 }
 

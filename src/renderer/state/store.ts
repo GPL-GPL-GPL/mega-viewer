@@ -1,8 +1,5 @@
 import { create } from 'zustand'
-import type { MosaicNode } from 'react-mosaic-component'
-import type { PaneAssignment } from '@shared/types'
-
-// App-wide store. Intentionally flat so selectors stay cheap.
+import type { PaneAssignment, WindowDescriptor } from '@shared/types'
 
 export type AuthPhase = 'unknown' | 'logged-out' | 'logging-in' | 'logged-in'
 
@@ -12,34 +9,102 @@ export interface AppState {
     email: string | null
     error: string | null
   }
-  // Mosaic layout tree. Null means "empty grid".
-  mosaic: MosaicNode<string> | null
-  // Per-pane file assignment. Key is the mosaic leaf id (we use strings).
-  panes: Record<string, PaneAssignment>
+  windows: WindowDescriptor[]
+  // Monotonic counters so each new window gets a fresh id and a sensible z.
+  nextId: number
+  topZ: number
 
   // actions
   setAuth: (patch: Partial<AppState['auth']>) => void
-  setMosaic: (node: MosaicNode<string> | null) => void
-  assignPane: (paneId: string, assignment: PaneAssignment) => void
-  clearPane: (paneId: string) => void
-  replaceAll: (mosaic: MosaicNode<string> | null, panes: Record<string, PaneAssignment>) => void
+  addWindow: (assignment?: PaneAssignment) => string
+  removeWindow: (id: string) => void
+  updateWindow: (id: string, patch: Partial<WindowDescriptor>) => void
+  assignWindow: (id: string, assignment: PaneAssignment) => void
+  clearAssignment: (id: string) => void
+  focusWindow: (id: string) => void
+  replaceAll: (windows: WindowDescriptor[]) => void
 }
 
-const DEFAULT_MOSAIC: MosaicNode<string> = 'pane-1'
+// Helper: cascade new windows so they don't all spawn on top of each other.
+function cascadePosition(existingCount: number): { x: number; y: number } {
+  const step = 28
+  return {
+    x: 40 + (existingCount % 8) * step,
+    y: 40 + (existingCount % 8) * step
+  }
+}
 
-export const useAppStore = create<AppState>((set) => ({
+const DEFAULT_SIZE = { width: 560, height: 360 }
+
+export const useAppStore = create<AppState>((set, get) => ({
   auth: { phase: 'unknown', email: null, error: null },
-  mosaic: DEFAULT_MOSAIC,
-  panes: {},
+  windows: [],
+  nextId: 1,
+  topZ: 1,
+
   setAuth: (patch) => set((s) => ({ auth: { ...s.auth, ...patch } })),
-  setMosaic: (node) => set({ mosaic: node }),
-  assignPane: (paneId, assignment) =>
-    set((s) => ({ panes: { ...s.panes, [paneId]: assignment } })),
-  clearPane: (paneId) =>
-    set((s) => {
-      const next = { ...s.panes }
-      delete next[paneId]
-      return { panes: next }
-    }),
-  replaceAll: (mosaic, panes) => set({ mosaic, panes })
+
+  addWindow: (assignment) => {
+    const { nextId, topZ, windows } = get()
+    const id = `w${nextId}`
+    const { x, y } = cascadePosition(windows.length)
+    const newWindow: WindowDescriptor = {
+      id,
+      x,
+      y,
+      width: DEFAULT_SIZE.width,
+      height: DEFAULT_SIZE.height,
+      zIndex: topZ + 1,
+      assignment
+    }
+    set({
+      windows: [...windows, newWindow],
+      nextId: nextId + 1,
+      topZ: topZ + 1
+    })
+    return id
+  },
+
+  removeWindow: (id) =>
+    set((s) => ({ windows: s.windows.filter((w) => w.id !== id) })),
+
+  updateWindow: (id, patch) =>
+    set((s) => ({
+      windows: s.windows.map((w) => (w.id === id ? { ...w, ...patch } : w))
+    })),
+
+  assignWindow: (id, assignment) =>
+    set((s) => ({
+      windows: s.windows.map((w) => (w.id === id ? { ...w, assignment } : w))
+    })),
+
+  clearAssignment: (id) =>
+    set((s) => ({
+      windows: s.windows.map((w) =>
+        w.id === id ? { ...w, assignment: undefined } : w
+      )
+    })),
+
+  focusWindow: (id) => {
+    const { windows, topZ } = get()
+    const target = windows.find((w) => w.id === id)
+    if (!target) return
+    // Already on top — nothing to do.
+    if (target.zIndex === topZ) return
+    set({
+      topZ: topZ + 1,
+      windows: windows.map((w) =>
+        w.id === id ? { ...w, zIndex: topZ + 1 } : w
+      )
+    })
+  },
+
+  replaceAll: (windows) => {
+    const maxZ = windows.reduce((acc, w) => Math.max(acc, w.zIndex), 0)
+    const maxId = windows.reduce((acc, w) => {
+      const n = parseInt(w.id.replace(/^w/, ''), 10)
+      return isNaN(n) ? acc : Math.max(acc, n)
+    }, 0)
+    set({ windows, topZ: maxZ, nextId: maxId + 1 })
+  }
 }))

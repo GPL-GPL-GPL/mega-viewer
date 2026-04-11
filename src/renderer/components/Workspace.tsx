@@ -1,26 +1,24 @@
 import { useCallback, useEffect } from 'react'
 import { useAppStore } from '../state/store'
 import FileTree from './FileTree'
-import MosaicWorkspace from './MosaicWorkspace'
+import WindowWorkspace from './WindowWorkspace'
 import PresetsBar from './PresetsBar'
 import styles from './Workspace.module.css'
 import type { Layout } from '@shared/types'
 
 export default function Workspace(): JSX.Element {
   const email = useAppStore((s) => s.auth.email)
-  const mosaic = useAppStore((s) => s.mosaic)
-  const panes = useAppStore((s) => s.panes)
+  const windows = useAppStore((s) => s.windows)
   const setAuth = useAppStore((s) => s.setAuth)
   const replaceAll = useAppStore((s) => s.replaceAll)
 
-  // Auto-save the workspace as the "last session" whenever layout or pane
-  // assignments change. Debounced via a 500 ms idle timer.
+  // Auto-save the workspace as the "last session" whenever windows change.
+  // Debounced via a 500 ms idle timer.
   useEffect(() => {
     const timer = setTimeout(() => {
       const payload: Layout = {
         name: '__last__',
-        mosaic,
-        panes,
+        windows,
         savedAt: Date.now()
       }
       window.api.layouts.saveLastSession(payload).catch((err) => {
@@ -28,12 +26,12 @@ export default function Workspace(): JSX.Element {
       })
     }, 500)
     return () => clearTimeout(timer)
-  }, [mosaic, panes])
+  }, [windows])
 
   const onLogout = useCallback(async () => {
     await window.api.auth.logout()
     setAuth({ phase: 'logged-out', email: null, error: null })
-    replaceAll('pane-1', {})
+    replaceAll([])
   }, [setAuth, replaceAll])
 
   return (
@@ -54,7 +52,7 @@ export default function Workspace(): JSX.Element {
           <FileTree />
         </aside>
         <section className={styles.center}>
-          <MosaicWorkspace />
+          <WindowWorkspace />
         </section>
       </main>
     </div>

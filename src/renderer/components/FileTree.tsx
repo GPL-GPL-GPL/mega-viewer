@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useState, type DragEvent } from 'react'
 import type { FolderEntry, PaneAssignment } from '@shared/types'
+import { useAppStore } from '../state/store'
 import styles from './FileTree.module.css'
 
 // A simple collapsible folder tree. Folders lazy-load their children on
-// first expand. Files are draggable onto mosaic panes via HTML5 DnD.
+// first expand. Files are draggable onto windows via HTML5 DnD, and
+// double-click spawns a new window with the file loaded.
 
 interface TreeNodeState {
   entry: FolderEntry | 'root'
@@ -36,23 +38,33 @@ function formatSize(bytes: number): string {
 }
 
 function FileRow({ entry }: { entry: FolderEntry }): JSX.Element {
+  const addWindow = useAppStore((s) => s.addWindow)
   const draggable = entry.mediaKind !== 'other'
+  const payload: PaneAssignment = {
+    megaNodeId: entry.nodeId,
+    name: entry.name,
+    mediaKind: entry.mediaKind,
+    mimeType: entry.mimeType
+  }
   const onDragStart = (e: DragEvent<HTMLDivElement>): void => {
-    const payload: PaneAssignment = {
-      megaNodeId: entry.nodeId,
-      name: entry.name,
-      mediaKind: entry.mediaKind,
-      mimeType: entry.mimeType
-    }
     e.dataTransfer.setData('application/x-mega-node', JSON.stringify(payload))
     e.dataTransfer.effectAllowed = 'copy'
+  }
+  const onDoubleClick = (): void => {
+    if (!draggable) return
+    addWindow(payload)
   }
   return (
     <div
       className={`${styles.row} ${styles.file} ${draggable ? '' : styles.rowDisabled}`}
       draggable={draggable}
       onDragStart={draggable ? onDragStart : undefined}
-      title={draggable ? `Drag onto a pane · ${formatSize(entry.size)}` : 'Unsupported file type'}
+      onDoubleClick={onDoubleClick}
+      title={
+        draggable
+          ? `Double-click to open in a new window, or drag onto an existing window · ${formatSize(entry.size)}`
+          : 'Unsupported file type'
+      }
     >
       <span className={styles.glyph}>{kindGlyph(entry)}</span>
       <span className={styles.name}>{entry.name}</span>

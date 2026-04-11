@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useAppStore } from '../state/store'
-import type { Layout, PaneAssignment } from '@shared/types'
-import type { MosaicNode } from 'react-mosaic-component'
+import type { Layout } from '@shared/types'
 import styles from './PresetsBar.module.css'
 
 // Top-bar preset selector: load / save / delete named layouts. Saving uses
 // a tiny inline prompt rather than a modal to keep scope small.
 
 export default function PresetsBar(): JSX.Element {
-  const mosaic = useAppStore((s) => s.mosaic)
-  const panes = useAppStore((s) => s.panes)
+  const windows = useAppStore((s) => s.windows)
   const replaceAll = useAppStore((s) => s.replaceAll)
 
   const [presets, setPresets] = useState<string[]>([])
@@ -36,10 +34,7 @@ export default function PresetsBar(): JSX.Element {
       try {
         const layout = await window.api.layouts.load(name)
         if (layout) {
-          replaceAll(
-            (layout.mosaic as MosaicNode<string> | null) ?? null,
-            layout.panes as Record<string, PaneAssignment>
-          )
+          replaceAll(layout.windows ?? [])
           setSelected(name)
         }
       } catch (err) {
@@ -54,8 +49,7 @@ export default function PresetsBar(): JSX.Element {
     if (!name) return
     const layout: Layout = {
       name,
-      mosaic,
-      panes,
+      windows,
       savedAt: Date.now()
     }
     try {
@@ -67,7 +61,7 @@ export default function PresetsBar(): JSX.Element {
     } catch (err) {
       window.api.log.error('layout save failed', { err: String(err), name })
     }
-  }, [draftName, mosaic, panes, refresh])
+  }, [draftName, windows, refresh])
 
   const onDelete = useCallback(async () => {
     if (!selected) return
