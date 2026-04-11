@@ -29,6 +29,11 @@ interface MegaStorage {
   email?: string
   close?: () => Promise<void>
   toJSON: () => unknown
+  // Fetches (or re-fetches) the file tree from Mega and populates
+  // storage.root / storage.files. Called automatically by password login
+  // when autoload is on, but must be called manually after fromJSON()
+  // because fromJSON explicitly disables autoload/autologin.
+  reload: (force?: boolean) => Promise<unknown>
 }
 
 export class MegaClient {
@@ -79,10 +84,17 @@ export class MegaClient {
       fromJSON: (json: unknown) => MegaStorage
     }
     const storage = StorageCtor.fromJSON(parsed)
-    await storage.ready
+    // Storage.fromJSON only rehydrates credentials/keys — it explicitly
+    // disables autoload/autologin, so storage.root is undefined until we
+    // fetch the tree ourselves. reload() issues Mega's `a: 'f'` request
+    // which populates storage.root, storage.files, and storage.mounts.
+    await storage.reload(true)
     this.storage = storage
     this.email = email
     this.indexTree(storage.root)
+    if (this.nodeIndex.size === 0) {
+      throw new Error('session restore fetched 0 nodes — session likely expired')
+    }
     getLogger().info({ email, nodes: this.nodeIndex.size }, 'mega: session restore ok')
   }
 
