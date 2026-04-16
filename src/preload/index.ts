@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { Api, AuthStatus, FolderEntry, Layout, LoginResult } from '@shared/types'
+import type { Api, AuthStatus, FolderEntry, Layout, LoginResult, SearchEntry } from '@shared/types'
 
 // The only surface the renderer is allowed to touch from main. No node
 // integration, no direct ipcRenderer access — just this object.
@@ -15,7 +15,9 @@ const api: Api = {
     listFolder: (nodeId: string | 'root'): Promise<FolderEntry[]> =>
       ipcRenderer.invoke('mega:listFolder', nodeId),
     getStreamUrl: (nodeId: string): Promise<string> =>
-      ipcRenderer.invoke('mega:getStreamUrl', nodeId)
+      ipcRenderer.invoke('mega:getStreamUrl', nodeId),
+    search: (query: string): Promise<SearchEntry[]> =>
+      ipcRenderer.invoke('mega:search', query)
   },
   layouts: {
     list: (): Promise<string[]> => ipcRenderer.invoke('layouts:list'),

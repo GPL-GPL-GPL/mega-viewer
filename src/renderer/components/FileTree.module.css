@@ -18,6 +18,66 @@
   flex-shrink: 0;
 }
 
+.searchBar {
+  position: relative;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+
+.searchInput {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 24px 5px 10px;
+  background: var(--color-bg-0);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  color: var(--color-text);
+  font-size: 12px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.searchInput::placeholder {
+  color: var(--color-text-dim);
+}
+
+.searchInput:focus {
+  border-color: var(--color-accent, var(--color-border-strong));
+  background: var(--color-bg-1);
+}
+
+.searchClear {
+  position: absolute;
+  top: 50%;
+  right: calc(var(--space-3) + 6px);
+  transform: translateY(-50%);
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--color-text-dim);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: 50%;
+}
+
+.searchClear:hover {
+  color: var(--color-text);
+  background: var(--color-bg-2);
+}
+
+.resultCount {
+  padding: var(--space-2) var(--space-4) var(--space-1);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--color-text-dim);
+}
+
 .scroll {
   flex: 1;
   overflow-y: auto;
@@ -82,11 +142,101 @@
   white-space: nowrap;
 }
 
+/* Two-line layout used by search result rows: filename on top, path
+   breadcrumb below in a smaller muted font. */
+.rowWithPath {
+  padding-top: 6px;
+  padding-bottom: 6px;
+  align-items: center;
+}
+
+.nameWithPath {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.nameWithPath .name {
+  color: var(--color-text);
+}
+
+.pathHint {
+  font-size: 10px;
+  color: var(--color-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .meta {
   color: var(--color-text-dim);
   font-size: 10px;
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
+}
+
+/* Right-aligned cluster: size on top, date on bottom. Two stacked muted
+   labels so a long folder name still ellipsizes cleanly without colliding
+   with the metadata column. */
+.metaStack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-dim);
+  font-size: 10px;
+  line-height: 1.1;
+  min-width: 0;
+}
+
+.metaSize {
+  white-space: nowrap;
+}
+
+.metaDate {
+  white-space: nowrap;
+  opacity: 0.8;
+}
+
+/* Sort dropdown lives in its own row above the tree, mirroring the
+   search bar styling so the sidebar reads as one stack of controls. */
+.sortBar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+
+.sortLabel {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--color-text-dim);
+  flex-shrink: 0;
+}
+
+.sortSelect {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  background: var(--color-bg-0);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  color: var(--color-text);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  outline: none;
+}
+
+.sortSelect:focus {
+  border-color: var(--color-accent, var(--color-border-strong));
 }
 
 .status {

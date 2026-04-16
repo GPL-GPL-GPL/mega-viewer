@@ -1,7 +1,7 @@
 import PQueue from 'p-queue'
 import type { Readable } from 'node:stream'
 import { Storage } from 'megajs'
-import type { FolderEntry } from '@shared/types'
+import type { FolderEntry, SearchEntry } from '@shared/types'
 import { getLogger, logError } from './logger'
 import { inspectFilename } from './mime'
 
@@ -17,6 +17,10 @@ interface MegaFileNode {
   nodeId?: string
   name?: string
   size?: number
+  // Mega's `ts` field — Unix epoch seconds when the node was created on
+  // Mega's servers. We multiply by 1000 at the boundary so the renderer
+  // gets a normal Date-friendly ms value.
+  timestamp?: number
   directory?: boolean
   children?: MegaFileNode[]
   download: (opts: { start?: number; end?: number }) => Readable
@@ -41,9 +45,21 @@ export class MegaClient {
   private email: string | null = null
   // Flat lookup: every node seen during tree walks is indexed by nodeId.
   private nodeIndex = new Map<string, MegaFileNode>()
+  // Flat, pre-materialized search corpus: one entry per non-root node with
+  // its parent path pre-computed. Built once at login alongside nodeIndex.
+  // Search is a linear substring scan over this array — O(n) but n is the
+  // total node count for the account (tens of thousands at most), and each
+  // comparison is a single String#includes, so it runs in ms-scale even for
+  // large drives. Avoids touching megajs internals at query time.
+  private searchIndex: SearchEntry[] = []
   // Folder listing cache: nodeId -> { entries, expiresAt }
   private listCache = new Map<string, { entries: FolderEntry[]; expiresAt: number }>()
   private readonly cacheTtlMs = 5 * 60 * 1000 // 5 minutes
+  // Recursive folder size cache: nodeId -> total bytes of every descendant
+  // file. Populated lazily on first read of a given folder; cleared on
+  // logout. Recursion is fine here — Mega's tree depth is bounded by user
+  // patience and even pathological drives stay well under stack limits.
+  private folderSizeCache = new Map<string, number>()
 
   // Serialize API calls. Mega's rate limit is not documented; we enforce
   // 1 concurrency and a 750 ms minimum spacing between list operations.
@@ -73,7 +89,10 @@ export class MegaClient {
     this.storage = storage
     this.email = email
     this.indexTree(storage.root)
-    getLogger().info({ email, nodes: this.nodeIndex.size }, 'mega: login ok')
+    getLogger().info(
+      { email, nodes: this.nodeIndex.size, searchable: this.searchIndex.length },
+      'mega: login ok'
+    )
   }
 
   async loginWithSession(sessionJson: string, email: string): Promise<void> {
@@ -95,7 +114,10 @@ export class MegaClient {
     if (this.nodeIndex.size === 0) {
       throw new Error('session restore fetched 0 nodes — session likely expired')
     }
-    getLogger().info({ email, nodes: this.nodeIndex.size }, 'mega: session restore ok')
+    getLogger().info(
+      { email, nodes: this.nodeIndex.size, searchable: this.searchIndex.length },
+      'mega: session restore ok'
+    )
   }
 
   exportSession(): string | null {
@@ -117,8 +139,33 @@ export class MegaClient {
     this.storage = null
     this.email = null
     this.nodeIndex.clear()
+    this.searchIndex = []
     this.listCache.clear()
+    this.folderSizeCache.clear()
     getLogger().info('mega: logged out')
+  }
+
+  // In-memory substring search over the pre-built index. Runs synchronously
+  // in the main process — no Mega API traffic — so the renderer can call
+  // this on every keystroke without rate-limit or latency worries.
+  //
+  // Matches are case-insensitive substring on the filename only (not on the
+  // path), which matches user expectation: "find me a file named X".
+  // Folders are filtered out: the UI uses search to pick media to drop into
+  // windows, and folder matches would just be noise.
+  search(query: string, limit = 500): SearchEntry[] {
+    if (!this.storage) return []
+    const q = query.trim().toLowerCase()
+    if (!q) return []
+    const results: SearchEntry[] = []
+    for (const entry of this.searchIndex) {
+      if (entry.kind !== 'file') continue
+      if (entry.name.toLowerCase().includes(q)) {
+        results.push(entry)
+        if (results.length >= limit) break
+      }
+    }
+    return results
   }
 
   async listFolder(nodeId: string | 'root'): Promise<FolderEntry[]> {
@@ -143,13 +190,16 @@ export class MegaClient {
       const entries: FolderEntry[] = children.map((child) => {
         const name = child.name ?? '(unnamed)'
         const isDir = Boolean(child.directory)
+        const timestampMs =
+          typeof child.timestamp === 'number' ? child.timestamp * 1000 : undefined
         if (isDir) {
           return {
             nodeId: child.nodeId ?? '',
             name,
             kind: 'folder',
             mediaKind: 'other',
-            size: 0
+            size: this.computeFolderSize(child),
+            timestamp: timestampMs
           }
         }
         const { mime, kind } = inspectFilename(name)
@@ -159,6 +209,7 @@ export class MegaClient {
           kind: 'file',
           mediaKind: kind,
           size: child.size ?? 0,
+          timestamp: timestampMs,
           mimeType: mime
         }
       })
@@ -182,6 +233,26 @@ export class MegaClient {
     return this.nodeIndex.get(nodeId) ?? null
   }
 
+  // Recursive descendant byte total. Cached on first read so a folder
+  // listing of N children is O(N) the first time and O(1) afterward, even
+  // if the same folder shows up later in a search result. We trust megajs
+  // to have the full child tree in memory after indexTree, so this never
+  // hits the network.
+  private computeFolderSize(node: MegaFileNode): number {
+    if (!node.directory) return node.size ?? 0
+    if (node.nodeId) {
+      const cached = this.folderSizeCache.get(node.nodeId)
+      if (cached !== undefined) return cached
+    }
+    let total = 0
+    for (const child of node.children ?? []) {
+      if (!child) continue
+      total += this.computeFolderSize(child)
+    }
+    if (node.nodeId) this.folderSizeCache.set(node.nodeId, total)
+    return total
+  }
+
   getFileSize(nodeId: string): number {
     const node = this.nodeIndex.get(nodeId)
     return node?.size ?? 0
@@ -198,23 +269,76 @@ export class MegaClient {
   }
 
   // Recursive walk to pre-index every visible node's id so we can open
-  // files by id later without asking the user to walk the tree first.
+  // files by id later without asking the user to walk the tree first. Also
+  // builds `searchIndex`, a flat array of every non-root node with its
+  // parent path pre-computed, so search() is a linear scan with no tree
+  // traversal at query time.
   //
   // Defensive: megajs may give us a root that is null/undefined when a
   // session restore lands before the tree is hydrated, and any child slot
   // can be missing. We skip empties rather than crash.
   private indexTree(root: MegaFileNode | undefined | null): void {
     this.nodeIndex.clear()
+    this.searchIndex = []
+    this.folderSizeCache.clear()
     if (!root) {
       getLogger().warn('mega: indexTree called with empty root')
       return
     }
-    const stack: (MegaFileNode | undefined | null)[] = [root]
+
+    // Root goes into nodeIndex (so listFolder('root') lookups can fall back
+    // to it) but is intentionally excluded from searchIndex — users don't
+    // want "Cloud Drive" showing up as a match for every query.
+    if (root.nodeId) this.nodeIndex.set(root.nodeId, root)
+
+    // DFS with an explicit stack. Each frame carries the node *and* the
+    // breadcrumb string for its parent, which is "" for root's direct
+    // children and otherwise a slash-joined ancestry excluding root.
+    const stack: Array<{ node: MegaFileNode; parentPath: string }> = []
+    for (const c of root.children ?? []) {
+      if (c) stack.push({ node: c, parentPath: '' })
+    }
     while (stack.length) {
-      const n = stack.pop()
-      if (!n) continue
-      if (n.nodeId) this.nodeIndex.set(n.nodeId, n)
-      if (n.children) for (const c of n.children) stack.push(c)
+      const { node, parentPath } = stack.pop()!
+      if (node.nodeId) this.nodeIndex.set(node.nodeId, node)
+
+      if (node.name && node.nodeId) {
+        const isDir = Boolean(node.directory)
+        const timestampMs =
+          typeof node.timestamp === 'number' ? node.timestamp * 1000 : undefined
+        if (isDir) {
+          this.searchIndex.push({
+            nodeId: node.nodeId,
+            name: node.name,
+            path: parentPath,
+            kind: 'folder',
+            mediaKind: 'other',
+            size: this.computeFolderSize(node),
+            timestamp: timestampMs
+          })
+        } else {
+          const { mime, kind } = inspectFilename(node.name)
+          this.searchIndex.push({
+            nodeId: node.nodeId,
+            name: node.name,
+            path: parentPath,
+            kind: 'file',
+            mediaKind: kind,
+            size: node.size ?? 0,
+            timestamp: timestampMs,
+            mimeType: mime
+          })
+        }
+      }
+
+      if (node.children) {
+        const childParent = parentPath
+          ? `${parentPath}/${node.name ?? ''}`
+          : node.name ?? ''
+        for (const c of node.children) {
+          if (c) stack.push({ node: c, parentPath: childParent })
+        }
+      }
     }
   }
 }

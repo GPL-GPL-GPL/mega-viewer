@@ -44,6 +44,49 @@
   background: black;
 }
 
+/* Image zoom container — fills the pane body, clips any overflow when the
+   image is scaled past the viewport, and owns the pointer events for the
+   wheel/drag gestures. touch-action:none suppresses the browser's own
+   pinch-zoom so our handler is the only thing interpreting wheel/touch. */
+.zoomWrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: black;
+  touch-action: none;
+  user-select: none;
+}
+
+.zoomImg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  /* Top-left origin keeps the zoom-to-cursor math clean: an image point at
+     (px, py) maps to (px*scale + tx, py*scale + ty) with no offset from
+     the center-origin default. */
+  transform-origin: 0 0;
+  /* Prevent the OS drag ghost — the wrapper handles pointer events. */
+  -webkit-user-drag: none;
+  pointer-events: none;
+}
+
+.zoomBadge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 3px 8px;
+  background: rgba(0, 0, 0, 0.65);
+  color: var(--color-text);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  pointer-events: none;
+}
+
 .audioWrap {
   display: flex;
   flex-direction: column;

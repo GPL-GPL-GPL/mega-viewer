@@ -61,6 +61,13 @@ export function registerIpc(): void {
     }
   })
 
+  // Synchronous-ish substring search over the pre-built index. No API
+  // traffic, no awaits that can fail — the handler is safe to call on
+  // every keystroke.
+  ipcMain.handle('mega:search', (_e, query: string) => {
+    return getMegaClient().search(query)
+  })
+
   // ---------- layouts ----------
 
   ipcMain.handle('layouts:list', async (): Promise<string[]> => {

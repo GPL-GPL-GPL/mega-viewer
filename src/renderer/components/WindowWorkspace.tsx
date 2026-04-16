@@ -12,6 +12,14 @@ import styles from './WindowWorkspace.module.css'
 //
 // The workspace is a bounded container — windows cannot be dragged outside it.
 //
+// Snapping: windows magnetically latch onto each other's edges and the canvas
+// edges within SNAP_THRESHOLD pixels during drag and on resize release, so
+// the user can build tiled "tetris" layouts without pixel-hunting. The snap
+// considers both aligning edges (left-to-left, etc.) and abutting edges
+// (right-of-A to left-of-B) so windows can share borders cleanly. Hold-
+// to-disable isn't implemented because with an 8px threshold there's always
+// enough headroom to land between snap lines when precision is needed.
+//
 // Presentation mode: hides the title bars and enters canvas fullscreen. The
 // carefully-placed layout is preserved by capturing the canvas dimensions at
 // the moment presentation is entered, then applying a uniform CSS transform
@@ -22,6 +30,117 @@ import styles from './WindowWorkspace.module.css'
 
 const MIN_SIZE = { width: 240, height: 180 }
 const DRAG_HANDLE_CLASS = 'window-drag-handle'
+const SNAP_THRESHOLD = 8
+
+interface Rect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+// Walk a list of candidate lines and return the signed delta that would
+// move `value` onto the nearest line, provided it's within `threshold`.
+// Returns 0 if no line is close enough. Signed so the caller can just add
+// it to the current coordinate.
+function findSnapDelta(value: number, lines: number[], threshold: number): number {
+  let best = 0
+  let bestDist = threshold + 1
+  for (const line of lines) {
+    const d = line - value
+    const ad = Math.abs(d)
+    if (ad < bestDist) {
+      best = d
+      bestDist = ad
+    }
+  }
+  return bestDist <= threshold ? best : 0
+}
+
+// Compute a snapped drag position. Both the left and right edges of the
+// moving window compete for the vertical snap lines (canvas edges + every
+// other window's left/right edges); whichever is closer wins. Same for
+// top/bottom vs horizontal lines. This gives you both "align with" and
+// "butt up against" behavior out of one pass.
+function computeDragSnap(
+  w: { width: number; height: number },
+  x: number,
+  y: number,
+  others: Rect[],
+  bounds: { width: number; height: number }
+): { x: number; y: number } {
+  const vLines = [0, bounds.width]
+  const hLines = [0, bounds.height]
+  for (const o of others) {
+    vLines.push(o.x, o.x + o.width)
+    hLines.push(o.y, o.y + o.height)
+  }
+
+  // Try snapping the left edge; if that fails, try the right edge.
+  let dx = findSnapDelta(x, vLines, SNAP_THRESHOLD)
+  if (dx === 0) dx = findSnapDelta(x + w.width, vLines, SNAP_THRESHOLD)
+
+  let dy = findSnapDelta(y, hLines, SNAP_THRESHOLD)
+  if (dy === 0) dy = findSnapDelta(y + w.height, hLines, SNAP_THRESHOLD)
+
+  return { x: x + dx, y: y + dy }
+}
+
+// Resize snap: only the edge(s) the user is actually grabbing move. The
+// direction string tells us which corners/edges were grabbed — a
+// 'bottomRight' resize can snap right/bottom but not left/top, etc. When a
+// snap would violate MIN_SIZE we revert that axis to the pre-snap value.
+function computeResizeSnap(
+  direction: string,
+  r: Rect,
+  others: Rect[],
+  bounds: { width: number; height: number }
+): Rect {
+  const vLines = [0, bounds.width]
+  const hLines = [0, bounds.height]
+  for (const o of others) {
+    vLines.push(o.x, o.x + o.width)
+    hLines.push(o.y, o.y + o.height)
+  }
+
+  const d = direction.toLowerCase()
+  const hasLeft = d.includes('left')
+  const hasRight = d.includes('right')
+  const hasTop = d.includes('top')
+  const hasBottom = d.includes('bottom')
+
+  let { x, y, width, height } = r
+
+  if (hasRight) {
+    const delta = findSnapDelta(x + width, vLines, SNAP_THRESHOLD)
+    const next = width + delta
+    if (next >= MIN_SIZE.width) width = next
+  } else if (hasLeft) {
+    const delta = findSnapDelta(x, vLines, SNAP_THRESHOLD)
+    const nextX = x + delta
+    const nextW = width - delta
+    if (nextW >= MIN_SIZE.width) {
+      x = nextX
+      width = nextW
+    }
+  }
+
+  if (hasBottom) {
+    const delta = findSnapDelta(y + height, hLines, SNAP_THRESHOLD)
+    const next = height + delta
+    if (next >= MIN_SIZE.height) height = next
+  } else if (hasTop) {
+    const delta = findSnapDelta(y, hLines, SNAP_THRESHOLD)
+    const nextY = y + delta
+    const nextH = height - delta
+    if (nextH >= MIN_SIZE.height) {
+      y = nextY
+      height = nextH
+    }
+  }
+
+  return { x, y, width, height }
+}
 
 export default function WindowWorkspace(): JSX.Element {
   const windows = useAppStore((s) => s.windows)
@@ -35,6 +154,14 @@ export default function WindowWorkspace(): JSX.Element {
   const setPresentation = useAppStore((s) => s.setPresentation)
 
   const canvasRef = useRef<HTMLDivElement>(null)
+  // The inner wrapper that actually holds the windows. We need a direct ref
+  // so the snap code can read the true bounds (clientWidth/clientHeight in
+  // window coordinates, before any presentation-mode transform is applied).
+  const scalerRef = useRef<HTMLDivElement>(null)
+  // Live-updating snapped position for the window currently being dragged.
+  // Feeds back into Rnd's controlled `position` prop so the window visibly
+  // latches under the cursor instead of only snapping on release.
+  const [activeDrag, setActiveDrag] = useState<{ id: string; x: number; y: number } | null>(null)
   // Dimensions captured at the moment presentation mode is entered. Used as
   // the inner wrapper size so the transform-scale trick below preserves
   // relative window positions.
@@ -179,12 +306,25 @@ export default function WindowWorkspace(): JSX.Element {
           </button>
         )}
 
-        <div className={presentation ? styles.scaler : styles.scalerFlat} style={scaleStyle}>
-          {windows.map((w) => (
+        <div
+          ref={scalerRef}
+          className={presentation ? styles.scaler : styles.scalerFlat}
+          style={scaleStyle}
+        >
+          {windows.map((w) => {
+            // While this window is actively being dragged, Rnd reads its
+            // position from activeDrag so the snap we computed in onDrag
+            // is what the user sees. Every other window reads from the
+            // committed store position.
+            const pos =
+              activeDrag?.id === w.id
+                ? { x: activeDrag.x, y: activeDrag.y }
+                : { x: w.x, y: w.y }
+            return (
             <Rnd
               key={w.id}
               size={{ width: w.width, height: w.height }}
-              position={{ x: w.x, y: w.y }}
+              position={pos}
               minWidth={MIN_SIZE.width}
               minHeight={MIN_SIZE.height}
               bounds="parent"
@@ -193,16 +333,66 @@ export default function WindowWorkspace(): JSX.Element {
               dragHandleClassName={DRAG_HANDLE_CLASS}
               style={{ zIndex: w.zIndex }}
               onDragStart={() => focusWindow(w.id)}
+              onDrag={(_e, d) => {
+                const el = scalerRef.current
+                if (!el) return
+                const bounds = { width: el.clientWidth, height: el.clientHeight }
+                const others: Rect[] = windows
+                  .filter((o) => o.id !== w.id)
+                  .map((o) => ({ x: o.x, y: o.y, width: o.width, height: o.height }))
+                const snapped = computeDragSnap(
+                  { width: w.width, height: w.height },
+                  d.x,
+                  d.y,
+                  others,
+                  bounds
+                )
+                setActiveDrag({ id: w.id, x: snapped.x, y: snapped.y })
+              }}
               onDragStop={(_e, d) => {
-                updateWindow(w.id, { x: d.x, y: d.y })
+                const el = scalerRef.current
+                let finalX = d.x
+                let finalY = d.y
+                if (el) {
+                  const bounds = { width: el.clientWidth, height: el.clientHeight }
+                  const others: Rect[] = windows
+                    .filter((o) => o.id !== w.id)
+                    .map((o) => ({ x: o.x, y: o.y, width: o.width, height: o.height }))
+                  const snapped = computeDragSnap(
+                    { width: w.width, height: w.height },
+                    d.x,
+                    d.y,
+                    others,
+                    bounds
+                  )
+                  finalX = snapped.x
+                  finalY = snapped.y
+                }
+                updateWindow(w.id, { x: finalX, y: finalY })
+                setActiveDrag(null)
               }}
               onResizeStart={() => focusWindow(w.id)}
-              onResizeStop={(_e, _dir, ref, _delta, position) => {
-                updateWindow(w.id, {
-                  width: ref.offsetWidth,
-                  height: ref.offsetHeight,
+              onResizeStop={(_e, dir, ref, _delta, position) => {
+                const el = scalerRef.current
+                const rect: Rect = {
                   x: position.x,
-                  y: position.y
+                  y: position.y,
+                  width: ref.offsetWidth,
+                  height: ref.offsetHeight
+                }
+                let finalRect = rect
+                if (el) {
+                  const bounds = { width: el.clientWidth, height: el.clientHeight }
+                  const others: Rect[] = windows
+                    .filter((o) => o.id !== w.id)
+                    .map((o) => ({ x: o.x, y: o.y, width: o.width, height: o.height }))
+                  finalRect = computeResizeSnap(dir, rect, others, bounds)
+                }
+                updateWindow(w.id, {
+                  x: finalRect.x,
+                  y: finalRect.y,
+                  width: finalRect.width,
+                  height: finalRect.height
                 })
               }}
             >
@@ -244,7 +434,8 @@ export default function WindowWorkspace(): JSX.Element {
                 </div>
               </div>
             </Rnd>
-          ))}
+            )
+          })}
         </div>
       </div>
     </div>

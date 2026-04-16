@@ -7,8 +7,23 @@ export interface FolderEntry {
   name: string
   kind: 'folder' | 'file'
   mediaKind: MediaKind
+  // For files: the file's own size in bytes. For folders: the recursive
+  // total of every descendant file (computed once per login by the main
+  // process). 0 for folders that are still empty or not yet indexed.
   size: number
+  // Mega's `ts` field promoted to milliseconds since epoch. For files this
+  // is when the file was uploaded; for folders this is when the folder was
+  // created. Optional because megajs doesn't always populate it on weird
+  // node types.
+  timestamp?: number
   mimeType?: string
+}
+
+// Flat search result: everything a FolderEntry has, plus the parent folder
+// path (e.g. "Photos/Vacations/2024") so the UI can show where the match
+// came from. Root-level results have path = "".
+export interface SearchEntry extends FolderEntry {
+  path: string
 }
 
 export interface AuthStatus {
@@ -56,6 +71,7 @@ export interface Api {
   mega: {
     listFolder: (nodeId: string | 'root') => Promise<FolderEntry[]>
     getStreamUrl: (nodeId: string) => Promise<string>
+    search: (query: string) => Promise<SearchEntry[]>
   }
   layouts: {
     list: () => Promise<string[]>

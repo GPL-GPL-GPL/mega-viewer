@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type DragEvent,
+  type PointerEvent as ReactPointerEvent
+} from 'react'
 import type { PaneAssignment } from '@shared/types'
 import styles from './MediaPane.module.css'
 
@@ -10,6 +17,171 @@ interface Props {
 // A single window body. Resolves a stream URL from the main process and
 // renders <video>, <img>, or <audio> depending on MIME kind. Also accepts
 // HTML5 drops from the sidebar to (re)assign content.
+
+// Image zoom limits. 1 = exactly fits the window (object-fit contain);
+// scrolling below this would just shrink the image inside its letterbox,
+// which isn't useful, so we clamp. 20× is enough to read any pixel detail.
+const ZOOM_MIN = 1
+const ZOOM_MAX = 20
+// Exponential wheel response — delta * ZOOM_STEP is the e^x factor, so
+// each notch scales by ~1.18× and a fast flick covers a wide range.
+const ZOOM_STEP = 0.0015
+
+interface Transform {
+  scale: number
+  tx: number
+  ty: number
+}
+
+const IDENTITY: Transform = { scale: 1, tx: 0, ty: 0 }
+
+// Wraps an <img> with wheel-to-zoom, drag-to-pan, double-click-to-reset.
+// Zoom is anchored on the cursor (the image point under the cursor before
+// the wheel event stays under it after), which makes "hunt for detail"
+// feel natural — scroll toward what you want to see and it comes to you.
+//
+// Pan is only active when scale > 1; at scale 1 the image fits perfectly
+// and there's nothing to pan to, so we return a zoom-in cursor instead of
+// a grab cursor to advertise that the drag gesture isn't useful.
+//
+// Wheel handling has to be a native listener, not React's onWheel, because
+// React attaches wheel listeners as passive since v17 and preventDefault()
+// is silently ignored on passive listeners. Without preventDefault the
+// browser would try to scroll the parent container on every wheel tick.
+function ZoomableImage({
+  src,
+  alt,
+  onError
+}: {
+  src: string
+  alt: string
+  onError: () => void
+}): JSX.Element {
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const [transform, setTransform] = useState<Transform>(IDENTITY)
+  // Mirror transform into a ref so the native wheel listener below can read
+  // the latest values without being re-subscribed on every state change.
+  const transformRef = useRef(transform)
+  transformRef.current = transform
+
+  // Active-pan bookkeeping. Kept in a ref so pointer moves don't trigger
+  // re-renders of the listener registration.
+  const panRef = useRef<{
+    startX: number
+    startY: number
+    baseTx: number
+    baseTy: number
+    pointerId: number
+  } | null>(null)
+
+  // Reset zoom when the underlying image changes (new file assigned).
+  useEffect(() => {
+    setTransform(IDENTITY)
+  }, [src])
+
+  // Native wheel listener — see comment above on why this can't be onWheel.
+  useEffect(() => {
+    const el = wrapRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent): void => {
+      e.preventDefault()
+      const rect = el.getBoundingClientRect()
+      const cx = e.clientX - rect.left
+      const cy = e.clientY - rect.top
+      const factor = Math.exp(-e.deltaY * ZOOM_STEP)
+      const current = transformRef.current
+      const next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, current.scale * factor))
+      if (next === current.scale) return
+      // At exactly 1× there's no translate to preserve — the image fits
+      // the viewport flush, so force the identity transform.
+      if (next === 1) {
+        setTransform(IDENTITY)
+        return
+      }
+      // Zoom-to-cursor math: keep the image point under the cursor fixed.
+      //   cursor == imgPoint * scale + translate
+      //   imgPoint == (cursor - translate) / scale
+      //   newTranslate = cursor - imgPoint * newScale
+      const ratio = next / current.scale
+      setTransform({
+        scale: next,
+        tx: cx - (cx - current.tx) * ratio,
+        ty: cy - (cy - current.ty) * ratio
+      })
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [])
+
+  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>): void => {
+    // Only left button, and only when there's actually something to pan to.
+    if (e.button !== 0) return
+    if (transformRef.current.scale <= 1) return
+    e.currentTarget.setPointerCapture(e.pointerId)
+    panRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      baseTx: transformRef.current.tx,
+      baseTy: transformRef.current.ty,
+      pointerId: e.pointerId
+    }
+  }
+
+  const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>): void => {
+    const p = panRef.current
+    if (!p) return
+    setTransform((t) => ({
+      ...t,
+      tx: p.baseTx + (e.clientX - p.startX),
+      ty: p.baseTy + (e.clientY - p.startY)
+    }))
+  }
+
+  const endPan = (e: ReactPointerEvent<HTMLDivElement>): void => {
+    const p = panRef.current
+    if (!p) return
+    try {
+      e.currentTarget.releasePointerCapture(p.pointerId)
+    } catch {
+      /* already released */
+    }
+    panRef.current = null
+  }
+
+  const onDoubleClick = (): void => {
+    setTransform(IDENTITY)
+  }
+
+  const zoomed = transform.scale > 1
+  const cursor = zoomed ? (panRef.current ? 'grabbing' : 'grab') : 'zoom-in'
+
+  return (
+    <div
+      ref={wrapRef}
+      className={styles.zoomWrap}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={endPan}
+      onPointerCancel={endPan}
+      onDoubleClick={onDoubleClick}
+      style={{ cursor }}
+    >
+      <img
+        className={styles.zoomImg}
+        src={src}
+        alt={alt}
+        draggable={false}
+        onError={onError}
+        style={{
+          transform: `translate(${transform.tx}px, ${transform.ty}px) scale(${transform.scale})`
+        }}
+      />
+      {zoomed && (
+        <div className={styles.zoomBadge}>{Math.round(transform.scale * 100)}%</div>
+      )}
+    </div>
+  )
+}
 
 export default function MediaPane({ assignment, onAssign }: Props): JSX.Element {
   const [url, setUrl] = useState<string | null>(null)
@@ -104,11 +276,9 @@ export default function MediaPane({ assignment, onAssign }: Props): JSX.Element 
       )}
 
       {assignment && !error && url && assignment.mediaKind === 'image' && (
-        <img
-          className={styles.media}
+        <ZoomableImage
           src={url}
           alt={assignment.name}
-          draggable={false}
           onError={() => setError('image failed to load')}
         />
       )}
