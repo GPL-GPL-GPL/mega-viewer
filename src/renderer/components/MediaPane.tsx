@@ -183,11 +183,61 @@ function ZoomableImage({
   )
 }
 
+// Format seconds as M:SS.t — tenths keep the A/B readout useful for fine
+// trimming (0.1s resolution lines up with timeupdate firing, see loop
+// effect below).
+function formatTime(s: number): string {
+  const m = Math.floor(s / 60)
+  const sec = Math.floor(s % 60)
+  const tenths = Math.floor((s - Math.floor(s)) * 10)
+  return `${m}:${sec.toString().padStart(2, '0')}.${tenths}`
+}
+
 export default function MediaPane({ assignment, onAssign }: Props): JSX.Element {
   const [url, setUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
+  // Custom A/B loop points (in seconds). Either may be null independently;
+  // the loop only activates once both are set. Reset on assignment change so
+  // a new file doesn't inherit stale points from the previous one.
+  const [loopA, setLoopA] = useState<number | null>(null)
+  const [loopB, setLoopB] = useState<number | null>(null)
+
+  useEffect(() => {
+    setLoopA(null)
+    setLoopB(null)
+  }, [assignment])
+
+  // Loop enforcement: when currentTime crosses the upper bound, seek back to
+  // the lower. timeupdate fires ~4×/sec in Chromium, which gives up to a
+  // ~250 ms overshoot — acceptable for an A/B looper and cheaper than a
+  // rAF poll. Normalize with min/max so the user can tap B before A.
+  useEffect(() => {
+    const el = videoRef.current
+    if (!el || loopA == null || loopB == null) return
+    const lo = Math.min(loopA, loopB)
+    const hi = Math.max(loopA, loopB)
+    const onTimeUpdate = (): void => {
+      if (el.currentTime >= hi) el.currentTime = lo
+    }
+    el.addEventListener('timeupdate', onTimeUpdate)
+    return () => el.removeEventListener('timeupdate', onTimeUpdate)
+  }, [loopA, loopB, url])
+
+  const setA = (): void => {
+    const el = videoRef.current
+    if (el) setLoopA(el.currentTime)
+  }
+  const setB = (): void => {
+    const el = videoRef.current
+    if (el) setLoopB(el.currentTime)
+  }
+  const clearLoop = (): void => {
+    setLoopA(null)
+    setLoopB(null)
+  }
+  const loopActive = loopA !== null && loopB !== null
 
   // Resolve the stream URL whenever the assignment changes.
   useEffect(() => {
@@ -266,7 +316,7 @@ export default function MediaPane({ assignment, onAssign }: Props): JSX.Element 
           className={styles.media}
           src={url}
           controls
-          loop
+          loop={!loopActive}
           playsInline
           preload="metadata"
           onError={() => setError('video element failed to load')}
@@ -305,11 +355,32 @@ export default function MediaPane({ assignment, onAssign }: Props): JSX.Element 
       {assignment && !error && !url && <div className={styles.loading}>preparing stream...</div>}
 
       {assignment && assignment.mediaKind === 'video' && (
-        <div className={styles.controls}>
-          <button className={styles.iconBtn} onClick={onFullscreen} title="fullscreen">
-            ⛶
-          </button>
-        </div>
+        <>
+          <div className={styles.loopBar}>
+            <button className={styles.iconBtn} onClick={setA} title="Set loop start at current time">
+              A
+            </button>
+            <button className={styles.iconBtn} onClick={setB} title="Set loop end at current time">
+              B
+            </button>
+            {(loopA !== null || loopB !== null) && (
+              <>
+                <span className={styles.loopText}>
+                  {loopA !== null ? formatTime(loopA) : '--'} →{' '}
+                  {loopB !== null ? formatTime(loopB) : '--'}
+                </span>
+                <button className={styles.iconBtn} onClick={clearLoop} title="Clear loop points">
+                  ×
+                </button>
+              </>
+            )}
+          </div>
+          <div className={styles.controls}>
+            <button className={styles.iconBtn} onClick={onFullscreen} title="fullscreen">
+              ⛶
+            </button>
+          </div>
+        </>
       )}
     </div>
   )

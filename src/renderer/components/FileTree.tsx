@@ -134,6 +134,12 @@ function sortEntries(entries: FolderEntry[], mode: SortMode): FolderEntry[] {
 
 function FileRow({ entry, path }: { entry: FolderEntry; path?: string }): JSX.Element {
   const addWindow = useAppStore((s) => s.addWindow)
+  // Flip to true when this file's nodeId is the current assignment of any
+  // open window. The selector returns a boolean, so zustand only re-renders
+  // this row when the flag actually toggles (not on every window move/resize).
+  const inUse = useAppStore((s) =>
+    s.windows.some((w) => w.assignment?.megaNodeId === entry.nodeId)
+  )
   const hoverCtx = useContext(HoverContext)
   const rowRef = useRef<HTMLDivElement>(null)
   const draggable = entry.mediaKind !== 'other'
@@ -169,12 +175,13 @@ function FileRow({ entry, path }: { entry: FolderEntry; path?: string }): JSX.El
   return (
     <div
       ref={rowRef}
-      className={`${styles.row} ${styles.file} ${hasPath ? styles.rowWithPath : ''} ${draggable ? '' : styles.rowDisabled}`}
+      className={`${styles.row} ${styles.file} ${hasPath ? styles.rowWithPath : ''} ${draggable ? '' : styles.rowDisabled} ${inUse ? styles.inUse : ''}`}
       draggable={draggable}
       onDragStart={draggable ? onDragStart : undefined}
       onDoubleClick={onDoubleClick}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
+      title={inUse ? 'Already open in a window' : undefined}
     >
       <span className={styles.glyph}>{kindGlyph(entry)}</span>
       {hasPath ? (

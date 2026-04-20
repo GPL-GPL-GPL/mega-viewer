@@ -120,6 +120,23 @@
   cursor: default;
 }
 
+/* Signals "this file is already open in a window" — prevents the user from
+   dragging the same file in twice. Left border is the strong visual cue so
+   a scanning eye catches it before reading the name. */
+.inUse {
+  background: rgba(74, 222, 128, 0.08);
+  box-shadow: inset 2px 0 0 rgb(74, 222, 128);
+}
+
+.inUse:hover {
+  background: rgba(74, 222, 128, 0.14);
+}
+
+.inUse .name,
+.inUse .nameWithPath .name {
+  color: rgb(134, 239, 172);
+}
+
 .chev {
   width: 10px;
   text-align: center;
