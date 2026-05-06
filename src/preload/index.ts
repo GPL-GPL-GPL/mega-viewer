@@ -1,5 +1,15 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { Api, AuthStatus, FolderEntry, Layout, LoginResult, SearchEntry } from '@shared/types'
+import type {
+  Api,
+  AuthStatus,
+  FileTag,
+  FolderEntry,
+  Layout,
+  LoginResult,
+  SearchEntry,
+  SearchMode,
+  TagMap
+} from '@shared/types'
 
 // The only surface the renderer is allowed to touch from main. No node
 // integration, no direct ipcRenderer access — just this object.
@@ -16,8 +26,8 @@ const api: Api = {
       ipcRenderer.invoke('mega:listFolder', nodeId),
     getStreamUrl: (nodeId: string): Promise<string> =>
       ipcRenderer.invoke('mega:getStreamUrl', nodeId),
-    search: (query: string): Promise<SearchEntry[]> =>
-      ipcRenderer.invoke('mega:search', query)
+    search: (query: string, mode?: SearchMode): Promise<SearchEntry[]> =>
+      ipcRenderer.invoke('mega:search', query, mode)
   },
   layouts: {
     list: (): Promise<string[]> => ipcRenderer.invoke('layouts:list'),
@@ -29,6 +39,11 @@ const api: Api = {
       ipcRenderer.invoke('layouts:loadLastSession'),
     saveLastSession: (layout: Layout): Promise<void> =>
       ipcRenderer.invoke('layouts:saveLastSession', layout)
+  },
+  tags: {
+    list: (): Promise<TagMap> => ipcRenderer.invoke('tags:list'),
+    set: (nodeId: string, tag: FileTag | null): Promise<void> =>
+      ipcRenderer.invoke('tags:set', nodeId, tag)
   },
   log: {
     error: (msg: string, meta?: Record<string, unknown>): void => {

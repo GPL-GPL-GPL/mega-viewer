@@ -1,7 +1,7 @@
 import PQueue from 'p-queue'
 import type { Readable } from 'node:stream'
 import { Storage } from 'megajs'
-import type { FolderEntry, SearchEntry } from '@shared/types'
+import type { FolderEntry, SearchEntry, SearchMode } from '@shared/types'
 import { getLogger, logError } from './logger'
 import { inspectFilename } from './mime'
 
@@ -149,17 +149,18 @@ export class MegaClient {
   // in the main process — no Mega API traffic — so the renderer can call
   // this on every keystroke without rate-limit or latency worries.
   //
-  // Matches are case-insensitive substring on the filename only (not on the
-  // path), which matches user expectation: "find me a file named X".
-  // Folders are filtered out: the UI uses search to pick media to drop into
-  // windows, and folder matches would just be noise.
-  search(query: string, limit = 500): SearchEntry[] {
+  // Matches are case-insensitive substring on the entry name (not the path),
+  // which matches user expectation: "find me a thing named X". The `mode`
+  // parameter scopes the match to files or folders; the two corpora are
+  // disjoint in the UI so mixing them would just be noise.
+  search(query: string, mode: SearchMode = 'files', limit = 500): SearchEntry[] {
     if (!this.storage) return []
     const q = query.trim().toLowerCase()
     if (!q) return []
+    const wantKind = mode === 'folders' ? 'folder' : 'file'
     const results: SearchEntry[] = []
     for (const entry of this.searchIndex) {
-      if (entry.kind !== 'file') continue
+      if (entry.kind !== wantKind) continue
       if (entry.name.toLowerCase().includes(q)) {
         results.push(entry)
         if (results.length >= limit) break

@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { PaneAssignment, WindowDescriptor } from '@shared/types'
+import type { FileTag, PaneAssignment, TagMap, WindowDescriptor } from '@shared/types'
 
 export type AuthPhase = 'unknown' | 'logged-out' | 'logging-in' | 'logged-in'
 
@@ -17,10 +17,12 @@ export interface AppState {
   // only the media (in its bezel-like window frame) is visible. Usually
   // paired with canvas fullscreen.
   presentation: boolean
+  // Persisted user tags — hydrated from main process on login.
+  tags: TagMap
 
   // actions
   setAuth: (patch: Partial<AppState['auth']>) => void
-  addWindow: (assignment?: PaneAssignment) => string
+  addWindow: (assignment?: PaneAssignment, position?: { x: number; y: number }) => string
   removeWindow: (id: string) => void
   updateWindow: (id: string, patch: Partial<WindowDescriptor>) => void
   assignWindow: (id: string, assignment: PaneAssignment) => void
@@ -28,6 +30,8 @@ export interface AppState {
   focusWindow: (id: string) => void
   replaceAll: (windows: WindowDescriptor[]) => void
   setPresentation: (value: boolean) => void
+  hydrateTags: (tags: TagMap) => void
+  setTag: (nodeId: string, tag: FileTag | null) => void
 }
 
 // Helper: cascade new windows so they don't all spawn on top of each other.
@@ -47,17 +51,20 @@ export const useAppStore = create<AppState>((set, get) => ({
   nextId: 1,
   topZ: 1,
   presentation: false,
+  tags: {},
 
   setAuth: (patch) => set((s) => ({ auth: { ...s.auth, ...patch } })),
 
-  addWindow: (assignment) => {
+  addWindow: (assignment, position) => {
     const { nextId, topZ, windows } = get()
     const id = `w${nextId}`
-    const { x, y } = cascadePosition(windows.length)
+    // Explicit position wins (drop on the canvas); otherwise cascade so
+    // multiple "+ new window" clicks don't pile on the same pixel.
+    const { x, y } = position ?? cascadePosition(windows.length)
     const newWindow: WindowDescriptor = {
       id,
-      x,
-      y,
+      x: Math.max(0, x),
+      y: Math.max(0, y),
       width: DEFAULT_SIZE.width,
       height: DEFAULT_SIZE.height,
       zIndex: topZ + 1,
@@ -114,5 +121,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ windows, topZ: maxZ, nextId: maxId + 1 })
   },
 
-  setPresentation: (value) => set({ presentation: value })
+  setPresentation: (value) => set({ presentation: value }),
+
+  hydrateTags: (tags) => set({ tags }),
+
+  // Optimistic: update local state first, fire off the persist IPC in the
+  // background. On persist failure we log but don't roll back — losing a
+  // tag write is less disruptive than silently reverting the UI.
+  setTag: (nodeId, tag) => {
+    set((s) => {
+      const next = { ...s.tags }
+      if (tag === null) delete next[nodeId]
+      else next[nodeId] = tag
+      return { tags: next }
+    })
+    window.api.tags.set(nodeId, tag).catch((err) => {
+      window.api.log.error('tags:set failed', { err: String(err), nodeId, tag })
+    })
+  }
 }))

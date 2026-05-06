@@ -26,6 +26,29 @@ export interface SearchEntry extends FolderEntry {
   path: string
 }
 
+// Search scope: match on file names only, or on folder names only. The UI
+// exposes this as a toggle above the search box; default is 'files' to
+// preserve prior behavior.
+export type SearchMode = 'files' | 'folders'
+
+// Media kind filter: sits above every other filter. When not 'all', hides
+// files whose mediaKind differs both from the tree and from search results.
+// Folders are never hidden by this filter — the user still navigates the
+// tree by folder structure regardless of what's inside.
+export type MediaKindFilter = 'all' | 'video' | 'image' | 'audio'
+
+// Two-tier user-applied file ratings, persisted across sessions.
+// S+ is the top tier; A+ is the second; untagged files carry no entry in
+// the tag map. Keyed by Mega nodeId so tags survive folder moves and
+// re-indexing of the same account.
+export type FileTag = 'S+' | 'A+'
+export type TagMap = Record<string, FileTag>
+
+// File-listing tag filter. 'all' lets every file through. 'any' requires a
+// tag of any tier — i.e. anything the user marked. 'A+'/'S+' restrict to
+// that specific tier. Folders are never filtered by this.
+export type TagFilter = 'all' | 'any' | 'A+' | 'S+'
+
 export interface AuthStatus {
   loggedIn: boolean
   email?: string
@@ -71,7 +94,7 @@ export interface Api {
   mega: {
     listFolder: (nodeId: string | 'root') => Promise<FolderEntry[]>
     getStreamUrl: (nodeId: string) => Promise<string>
-    search: (query: string) => Promise<SearchEntry[]>
+    search: (query: string, mode?: SearchMode) => Promise<SearchEntry[]>
   }
   layouts: {
     list: () => Promise<string[]>
@@ -80,6 +103,10 @@ export interface Api {
     delete: (name: string) => Promise<void>
     loadLastSession: () => Promise<Layout | null>
     saveLastSession: (layout: Layout) => Promise<void>
+  }
+  tags: {
+    list: () => Promise<TagMap>
+    set: (nodeId: string, tag: FileTag | null) => Promise<void>
   }
   log: {
     error: (msg: string, meta?: Record<string, unknown>) => void

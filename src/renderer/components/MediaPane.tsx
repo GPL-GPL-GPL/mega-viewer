@@ -7,6 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent
 } from 'react'
 import type { PaneAssignment } from '@shared/types'
+import VideoControls from './VideoControls'
 import styles from './MediaPane.module.css'
 
 interface Props {
@@ -183,21 +184,12 @@ function ZoomableImage({
   )
 }
 
-// Format seconds as M:SS.t — tenths keep the A/B readout useful for fine
-// trimming (0.1s resolution lines up with timeupdate firing, see loop
-// effect below).
-function formatTime(s: number): string {
-  const m = Math.floor(s / 60)
-  const sec = Math.floor(s % 60)
-  const tenths = Math.floor((s - Math.floor(s)) * 10)
-  return `${m}:${sec.toString().padStart(2, '0')}.${tenths}`
-}
-
 export default function MediaPane({ assignment, onAssign }: Props): JSX.Element {
   const [url, setUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
+  const paneRef = useRef<HTMLDivElement>(null)
   // Custom A/B loop points (in seconds). Either may be null independently;
   // the loop only activates once both are set. Reset on assignment change so
   // a new file doesn't inherit stale points from the previous one.
@@ -286,13 +278,16 @@ export default function MediaPane({ assignment, onAssign }: Props): JSX.Element 
 
   const onDragLeave = (): void => setDragOver(false)
 
+  // Fullscreen the pane, not the video — so our custom VideoControls bar
+  // remains visible (the native video element's fullscreen hides overlays).
   const onFullscreen = (): void => {
-    const el = videoRef.current
+    const el = paneRef.current
     if (el?.requestFullscreen) void el.requestFullscreen()
   }
 
   return (
     <div
+      ref={paneRef}
       className={`${styles.pane} ${dragOver ? styles.dragOver : ''}`}
       onDrop={onDrop}
       onDragOver={onDragOver}
@@ -315,10 +310,15 @@ export default function MediaPane({ assignment, onAssign }: Props): JSX.Element 
           ref={videoRef}
           className={styles.media}
           src={url}
-          controls
           loop={!loopActive}
           playsInline
           preload="metadata"
+          onClick={() => {
+            const v = videoRef.current
+            if (!v) return
+            if (v.paused) void v.play().catch(() => {})
+            else v.pause()
+          }}
           onError={() => setError('video element failed to load')}
         >
           <track kind="captions" />
@@ -354,33 +354,18 @@ export default function MediaPane({ assignment, onAssign }: Props): JSX.Element 
 
       {assignment && !error && !url && <div className={styles.loading}>preparing stream...</div>}
 
-      {assignment && assignment.mediaKind === 'video' && (
-        <>
-          <div className={styles.loopBar}>
-            <button className={styles.iconBtn} onClick={setA} title="Set loop start at current time">
-              A
-            </button>
-            <button className={styles.iconBtn} onClick={setB} title="Set loop end at current time">
-              B
-            </button>
-            {(loopA !== null || loopB !== null) && (
-              <>
-                <span className={styles.loopText}>
-                  {loopA !== null ? formatTime(loopA) : '--'} →{' '}
-                  {loopB !== null ? formatTime(loopB) : '--'}
-                </span>
-                <button className={styles.iconBtn} onClick={clearLoop} title="Clear loop points">
-                  ×
-                </button>
-              </>
-            )}
-          </div>
-          <div className={styles.controls}>
-            <button className={styles.iconBtn} onClick={onFullscreen} title="fullscreen">
-              ⛶
-            </button>
-          </div>
-        </>
+      {assignment && !error && url && assignment.mediaKind === 'video' && (
+        <VideoControls
+          videoRef={videoRef}
+          loopA={loopA}
+          loopB={loopB}
+          onQuickSetA={setA}
+          onQuickSetB={setB}
+          onClearLoop={clearLoop}
+          onSetLoopA={setLoopA}
+          onSetLoopB={setLoopB}
+          onFullscreen={onFullscreen}
+        />
       )}
     </div>
   )

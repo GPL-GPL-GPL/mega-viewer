@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Rnd } from 'react-rnd'
 import type { DragEvent } from 'react'
 import type { PaneAssignment } from '@shared/types'
@@ -6,31 +6,33 @@ import { useAppStore } from '../state/store'
 import MediaPane from './MediaPane'
 import styles from './WindowWorkspace.module.css'
 
-// Free-floating windows. Each window is an <Rnd> that can be dragged by its
-// title bar and resized from any edge/corner. Bodies accept HTML5 drops from
-// the sidebar (handled inside MediaPane).
+// Free-floating windows on an infinitely scrollable canvas. Each window is
+// an <Rnd> that can be dragged by its title bar and resized from any
+// edge/corner; bodies accept HTML5 drops from the sidebar.
 //
-// The workspace is a bounded container — windows cannot be dragged outside it.
+// Snapping: windows magnetically latch onto each other's edges and the
+// canvas left/right edges within SNAP_THRESHOLD pixels. The top edge also
+// snaps to zero. The *bottom* has no snap line — the canvas grows as
+// windows move down, so there's no meaningful "bottom edge" to snap to.
 //
-// Snapping: windows magnetically latch onto each other's edges and the canvas
-// edges within SNAP_THRESHOLD pixels during drag and on resize release, so
-// the user can build tiled "tetris" layouts without pixel-hunting. The snap
-// considers both aligning edges (left-to-left, etc.) and abutting edges
-// (right-of-A to left-of-B) so windows can share borders cleanly. Hold-
-// to-disable isn't implemented because with an 8px threshold there's always
-// enough headroom to land between snap lines when precision is needed.
+// Infinite scroll: the canvas is overflow-y:auto. The inner content layer's
+// height is computed from the furthest window (y + height) plus a bottom
+// buffer, so there's always empty canvas below the last window to drop
+// new content onto. Scroll down → reveal more space → drop → content
+// height recomputes and the buffer moves further down.
 //
-// Presentation mode: hides the title bars and enters canvas fullscreen. The
-// carefully-placed layout is preserved by capturing the canvas dimensions at
-// the moment presentation is entered, then applying a uniform CSS transform
-// scale to a fixed-size wrapper containing all windows. This means windows
-// never "know" the canvas grew — they still operate on their original pixel
-// coordinates inside the inner wrapper — and a 4-window grid that fills a
-// 1200×700 canvas cleanly fills a 1920×1080 fullscreen proportionally.
+// Presentation / fullscreen: the canvas goes fullscreen and keeps scrolling
+// natively. No transform, no scale-to-fit — the authored arrangement plays
+// at its original pixel dimensions, and the user scrolls through their mix
+// vertically. All media stays playing regardless of whether it's currently
+// on-screen.
 
 const MIN_SIZE = { width: 240, height: 180 }
 const DRAG_HANDLE_CLASS = 'window-drag-handle'
 const SNAP_THRESHOLD = 8
+// Empty space below the lowest window. Big enough that dropping "at the
+// bottom" gives you room to arrange before the buffer shifts further down.
+const BOTTOM_BUFFER = 600
 
 interface Rect {
   x: number
@@ -41,8 +43,6 @@ interface Rect {
 
 // Walk a list of candidate lines and return the signed delta that would
 // move `value` onto the nearest line, provided it's within `threshold`.
-// Returns 0 if no line is close enough. Signed so the caller can just add
-// it to the current coordinate.
 function findSnapDelta(value: number, lines: number[], threshold: number): number {
   let best = 0
   let bestDist = threshold + 1
@@ -57,26 +57,23 @@ function findSnapDelta(value: number, lines: number[], threshold: number): numbe
   return bestDist <= threshold ? best : 0
 }
 
-// Compute a snapped drag position. Both the left and right edges of the
-// moving window compete for the vertical snap lines (canvas edges + every
-// other window's left/right edges); whichever is closer wins. Same for
-// top/bottom vs horizontal lines. This gives you both "align with" and
-// "butt up against" behavior out of one pass.
 function computeDragSnap(
   w: { width: number; height: number },
   x: number,
   y: number,
   others: Rect[],
-  bounds: { width: number; height: number }
+  canvasWidth: number
 ): { x: number; y: number } {
-  const vLines = [0, bounds.width]
-  const hLines = [0, bounds.height]
+  // Vertical lines: canvas left/right + every other window's left/right.
+  // Horizontal lines: canvas top (0) + every other window's top/bottom.
+  // We intentionally omit the canvas bottom — there isn't one.
+  const vLines = [0, canvasWidth]
+  const hLines = [0]
   for (const o of others) {
     vLines.push(o.x, o.x + o.width)
     hLines.push(o.y, o.y + o.height)
   }
 
-  // Try snapping the left edge; if that fails, try the right edge.
   let dx = findSnapDelta(x, vLines, SNAP_THRESHOLD)
   if (dx === 0) dx = findSnapDelta(x + w.width, vLines, SNAP_THRESHOLD)
 
@@ -86,18 +83,14 @@ function computeDragSnap(
   return { x: x + dx, y: y + dy }
 }
 
-// Resize snap: only the edge(s) the user is actually grabbing move. The
-// direction string tells us which corners/edges were grabbed — a
-// 'bottomRight' resize can snap right/bottom but not left/top, etc. When a
-// snap would violate MIN_SIZE we revert that axis to the pre-snap value.
 function computeResizeSnap(
   direction: string,
   r: Rect,
   others: Rect[],
-  bounds: { width: number; height: number }
+  canvasWidth: number
 ): Rect {
-  const vLines = [0, bounds.width]
-  const hLines = [0, bounds.height]
+  const vLines = [0, canvasWidth]
+  const hLines = [0]
   for (const o of others) {
     vLines.push(o.x, o.x + o.width)
     hLines.push(o.y, o.y + o.height)
@@ -154,44 +147,84 @@ export default function WindowWorkspace(): JSX.Element {
   const setPresentation = useAppStore((s) => s.setPresentation)
 
   const canvasRef = useRef<HTMLDivElement>(null)
-  // The inner wrapper that actually holds the windows. We need a direct ref
-  // so the snap code can read the true bounds (clientWidth/clientHeight in
-  // window coordinates, before any presentation-mode transform is applied).
   const scalerRef = useRef<HTMLDivElement>(null)
-  // Live-updating snapped position for the window currently being dragged.
-  // Feeds back into Rnd's controlled `position` prop so the window visibly
-  // latches under the cursor instead of only snapping on release.
   const [activeDrag, setActiveDrag] = useState<{ id: string; x: number; y: number } | null>(null)
-  // Dimensions captured at the moment presentation mode is entered. Used as
-  // the inner wrapper size so the transform-scale trick below preserves
-  // relative window positions.
-  const [baseSize, setBaseSize] = useState<{ w: number; h: number } | null>(null)
-  // Current canvas dimensions, tracked so we can recompute the scale when
-  // the container resizes (e.g. entering/leaving fullscreen).
-  const [canvasSize, setCanvasSize] = useState<{ w: number; h: number } | null>(null)
+  // Track viewport height so min-height on the content can fill the canvas
+  // even when no windows have been added yet.
+  const [viewportHeight, setViewportHeight] = useState(0)
+  // Reflects whether at least one video in the canvas is currently playing;
+  // drives the play/pause-all button's label and icon. Tracked via a
+  // document-level capture listener rather than a ref registry so it
+  // trivially picks up videos that MediaPane creates/destroys over time.
+  const [anyPlaying, setAnyPlaying] = useState(false)
 
-  // Observe the canvas so we always know its current size while in
-  // presentation mode. This lets the scale transform react live to the
-  // fullscreen transition without us having to guess the target size.
-  useLayoutEffect(() => {
-    if (!presentation) return
+  // Reconcile anyPlaying by polling the DOM. Video elements don't bubble
+  // 'play'/'pause' by default so a capture-phase listener would need to
+  // attach at the canvas level and re-attach on every DOM mutation — not
+  // worth it for a toolbar button whose state updates at user timescales.
+  // 500 ms poll is well below the latency at which a toggle feels stale.
+  useEffect(() => {
     const el = canvasRef.current
     if (!el) return
-    setCanvasSize({ w: el.clientWidth, h: el.clientHeight })
-    const ro = new ResizeObserver(() => {
-      setCanvasSize({ w: el.clientWidth, h: el.clientHeight })
-    })
+    const update = (): void => {
+      const videos = el.querySelectorAll('video')
+      let playing = false
+      for (const v of videos) {
+        if (!v.paused && !v.ended) {
+          playing = true
+          break
+        }
+      }
+      setAnyPlaying(playing)
+    }
+    update()
+    const handle = window.setInterval(update, 500)
+    return () => window.clearInterval(handle)
+  }, [])
+
+  const toggleAllVideos = useCallback((): void => {
+    const el = canvasRef.current
+    if (!el) return
+    const videos = el.querySelectorAll('video')
+    // Single pass to determine the target action, then a second pass to
+    // apply it. "Pause all" wins if anything is playing so the button
+    // behaves as an unambiguous global stop.
+    let shouldPause = false
+    for (const v of videos) {
+      if (!v.paused && !v.ended) {
+        shouldPause = true
+        break
+      }
+    }
+    for (const v of videos) {
+      if (shouldPause) v.pause()
+      else void v.play().catch(() => {})
+    }
+    setAnyPlaying(!shouldPause && videos.length > 0)
+  }, [])
+
+  useEffect(() => {
+    const el = canvasRef.current
+    if (!el) return
+    setViewportHeight(el.clientHeight)
+    const ro = new ResizeObserver(() => setViewportHeight(el.clientHeight))
     ro.observe(el)
     return () => ro.disconnect()
-  }, [presentation])
+  }, [])
 
-  // When the user hits ESC (or the browser otherwise leaves fullscreen),
-  // exit presentation mode as well so the chrome comes back.
+  // Content height = furthest window bottom + buffer, floored to viewport
+  // height so there's always at least one screen of empty canvas.
+  const contentHeight = useMemo(() => {
+    const furthest = windows.reduce((m, w) => Math.max(m, w.y + w.height), 0)
+    return Math.max(viewportHeight, furthest + BOTTOM_BUFFER)
+  }, [windows, viewportHeight])
+
+  // ESC out of browser fullscreen should also exit our presentation mode so
+  // the sidebar/topbar come back.
   useEffect(() => {
     const onFsChange = (): void => {
       if (!document.fullscreenElement && presentation) {
         setPresentation(false)
-        setBaseSize(null)
       }
     }
     document.addEventListener('fullscreenchange', onFsChange)
@@ -201,21 +234,16 @@ export default function WindowWorkspace(): JSX.Element {
   const enterPresentation = useCallback(async () => {
     const el = canvasRef.current
     if (!el) return
-    setBaseSize({ w: el.clientWidth, h: el.clientHeight })
     setPresentation(true)
-    // requestFullscreen must be called inside a user gesture, which we are.
     try {
       await el.requestFullscreen()
     } catch (err) {
       window.api.log.error('requestFullscreen failed', { err: String(err) })
-      // Presentation mode still works without fullscreen (chrome still hidden),
-      // so we leave the flag on.
     }
   }, [setPresentation])
 
   const exitPresentation = useCallback(async () => {
     setPresentation(false)
-    setBaseSize(null)
     if (document.fullscreenElement) {
       try {
         await document.exitFullscreen()
@@ -225,16 +253,26 @@ export default function WindowWorkspace(): JSX.Element {
     }
   }, [setPresentation])
 
-  // When a file is dropped onto an empty area of the workspace (not onto an
-  // existing window), spawn a new window containing that file.
+  // Drop onto empty canvas creates a new window at the cursor. clientY is
+  // viewport-relative, so we add scrollTop to land in canvas space — the
+  // whole point of an infinite canvas is that drops below the fold place
+  // windows below the fold.
   const onWorkspaceDrop = (e: DragEvent<HTMLDivElement>): void => {
-    if (e.defaultPrevented) return // a child window already handled it
+    if (e.defaultPrevented) return
     const raw = e.dataTransfer.getData('application/x-mega-node')
     if (!raw) return
     e.preventDefault()
+    const canvas = canvasRef.current
+    const rect = canvas?.getBoundingClientRect()
+    const scrollTop = canvas?.scrollTop ?? 0
+    // Offset by roughly half the default window so the drop point lands on
+    // the window's center rather than its top-left — matches the "grab"
+    // ghost the browser shows during drag.
+    const x = rect ? e.clientX - rect.left - 280 : undefined
+    const y = rect ? e.clientY - rect.top + scrollTop - 40 : undefined
     try {
       const payload = JSON.parse(raw) as PaneAssignment
-      addWindow(payload)
+      addWindow(payload, x != null && y != null ? { x, y } : undefined)
     } catch (err) {
       window.api.log.error('workspace drop: bad payload', { err: String(err) })
     }
@@ -247,21 +285,6 @@ export default function WindowWorkspace(): JSX.Element {
     }
   }
 
-  // Compute the scale + letterboxing offsets for the fixed-size inner
-  // wrapper. Uniform scale preserves aspect ratios of individual windows.
-  const scaleStyle = ((): React.CSSProperties => {
-    if (!presentation || !baseSize || !canvasSize) return {}
-    const scale = Math.min(canvasSize.w / baseSize.w, canvasSize.h / baseSize.h)
-    const scaledW = baseSize.w * scale
-    const scaledH = baseSize.h * scale
-    return {
-      width: baseSize.w,
-      height: baseSize.h,
-      transform: `translate(${(canvasSize.w - scaledW) / 2}px, ${(canvasSize.h - scaledH) / 2}px) scale(${scale})`,
-      transformOrigin: 'top left'
-    }
-  })()
-
   const canvasClass = `${styles.canvas} ${presentation ? styles.canvasPresent : ''}`
   const windowClass = `${styles.window} ${presentation ? styles.windowPresent : ''}`
 
@@ -272,12 +295,19 @@ export default function WindowWorkspace(): JSX.Element {
           <button className={styles.btn} onClick={() => addWindow()}>
             + new window
           </button>
+          <button
+            className={styles.btn}
+            onClick={toggleAllVideos}
+            title={anyPlaying ? 'Pause every video on the canvas' : 'Play every video on the canvas'}
+          >
+            {anyPlaying ? '⏸ pause all' : '▶ play all'}
+          </button>
           <button className={styles.btn} onClick={() => void enterPresentation()}>
             present · fullscreen
           </button>
           <span className={styles.hint}>
-            drag the title bar to move · drag any edge to resize · drop files
-            from the sidebar onto a window or the empty canvas
+            drag the title bar to move · drag any edge to resize · scroll down
+            for more canvas · drop files anywhere
           </span>
         </div>
       )}
@@ -287,15 +317,6 @@ export default function WindowWorkspace(): JSX.Element {
         onDrop={onWorkspaceDrop}
         onDragOver={onWorkspaceDragOver}
       >
-        {windows.length === 0 && !presentation && (
-          <div className={styles.empty}>
-            <p>no windows yet</p>
-            <button className={styles.btn} onClick={() => addWindow()}>
-              create first window
-            </button>
-          </div>
-        )}
-
         {presentation && (
           <button
             className={styles.exitPill}
@@ -308,53 +329,39 @@ export default function WindowWorkspace(): JSX.Element {
 
         <div
           ref={scalerRef}
-          className={presentation ? styles.scaler : styles.scalerFlat}
-          style={scaleStyle}
+          className={styles.content}
+          style={{ height: contentHeight }}
         >
+          {windows.length === 0 && !presentation && (
+            <div className={styles.empty} style={{ height: viewportHeight || '100%' }}>
+              <p>no windows yet</p>
+              <button className={styles.btn} onClick={() => addWindow()}>
+                create first window
+              </button>
+            </div>
+          )}
+
           {windows.map((w) => {
-            // While this window is actively being dragged, Rnd reads its
-            // position from activeDrag so the snap we computed in onDrag
-            // is what the user sees. Every other window reads from the
-            // committed store position.
             const pos =
               activeDrag?.id === w.id
                 ? { x: activeDrag.x, y: activeDrag.y }
                 : { x: w.x, y: w.y }
             return (
-            <Rnd
-              key={w.id}
-              size={{ width: w.width, height: w.height }}
-              position={pos}
-              minWidth={MIN_SIZE.width}
-              minHeight={MIN_SIZE.height}
-              bounds="parent"
-              disableDragging={presentation}
-              enableResizing={!presentation}
-              dragHandleClassName={DRAG_HANDLE_CLASS}
-              style={{ zIndex: w.zIndex }}
-              onDragStart={() => focusWindow(w.id)}
-              onDrag={(_e, d) => {
-                const el = scalerRef.current
-                if (!el) return
-                const bounds = { width: el.clientWidth, height: el.clientHeight }
-                const others: Rect[] = windows
-                  .filter((o) => o.id !== w.id)
-                  .map((o) => ({ x: o.x, y: o.y, width: o.width, height: o.height }))
-                const snapped = computeDragSnap(
-                  { width: w.width, height: w.height },
-                  d.x,
-                  d.y,
-                  others,
-                  bounds
-                )
-                setActiveDrag({ id: w.id, x: snapped.x, y: snapped.y })
-              }}
-              onDragStop={(_e, d) => {
-                const el = scalerRef.current
-                let finalX = d.x
-                let finalY = d.y
-                if (el) {
-                  const bounds = { width: el.clientWidth, height: el.clientHeight }
+              <Rnd
+                key={w.id}
+                size={{ width: w.width, height: w.height }}
+                position={pos}
+                minWidth={MIN_SIZE.width}
+                minHeight={MIN_SIZE.height}
+                bounds="parent"
+                disableDragging={presentation}
+                enableResizing={!presentation}
+                dragHandleClassName={DRAG_HANDLE_CLASS}
+                style={{ zIndex: w.zIndex }}
+                onDragStart={() => focusWindow(w.id)}
+                onDrag={(_e, d) => {
+                  const el = scalerRef.current
+                  if (!el) return
                   const others: Rect[] = windows
                     .filter((o) => o.id !== w.id)
                     .map((o) => ({ x: o.x, y: o.y, width: o.width, height: o.height }))
@@ -363,77 +370,93 @@ export default function WindowWorkspace(): JSX.Element {
                     d.x,
                     d.y,
                     others,
-                    bounds
+                    el.clientWidth
                   )
-                  finalX = snapped.x
-                  finalY = snapped.y
-                }
-                updateWindow(w.id, { x: finalX, y: finalY })
-                setActiveDrag(null)
-              }}
-              onResizeStart={() => focusWindow(w.id)}
-              onResizeStop={(_e, dir, ref, _delta, position) => {
-                const el = scalerRef.current
-                const rect: Rect = {
-                  x: position.x,
-                  y: position.y,
-                  width: ref.offsetWidth,
-                  height: ref.offsetHeight
-                }
-                let finalRect = rect
-                if (el) {
-                  const bounds = { width: el.clientWidth, height: el.clientHeight }
-                  const others: Rect[] = windows
-                    .filter((o) => o.id !== w.id)
-                    .map((o) => ({ x: o.x, y: o.y, width: o.width, height: o.height }))
-                  finalRect = computeResizeSnap(dir, rect, others, bounds)
-                }
-                updateWindow(w.id, {
-                  x: finalRect.x,
-                  y: finalRect.y,
-                  width: finalRect.width,
-                  height: finalRect.height
-                })
-              }}
-            >
-              <div className={windowClass} onMouseDown={() => focusWindow(w.id)}>
-                {!presentation && (
-                  <div className={`${styles.titleBar} ${DRAG_HANDLE_CLASS}`}>
-                    <span className={styles.title}>{w.assignment?.name ?? 'empty window'}</span>
-                    <div className={styles.titleButtons}>
-                      {w.assignment && (
+                  setActiveDrag({ id: w.id, x: snapped.x, y: snapped.y })
+                }}
+                onDragStop={(_e, d) => {
+                  const el = scalerRef.current
+                  let finalX = d.x
+                  let finalY = d.y
+                  if (el) {
+                    const others: Rect[] = windows
+                      .filter((o) => o.id !== w.id)
+                      .map((o) => ({ x: o.x, y: o.y, width: o.width, height: o.height }))
+                    const snapped = computeDragSnap(
+                      { width: w.width, height: w.height },
+                      d.x,
+                      d.y,
+                      others,
+                      el.clientWidth
+                    )
+                    finalX = snapped.x
+                    finalY = snapped.y
+                  }
+                  updateWindow(w.id, { x: finalX, y: finalY })
+                  setActiveDrag(null)
+                }}
+                onResizeStart={() => focusWindow(w.id)}
+                onResizeStop={(_e, dir, ref, _delta, position) => {
+                  const el = scalerRef.current
+                  const rect: Rect = {
+                    x: position.x,
+                    y: position.y,
+                    width: ref.offsetWidth,
+                    height: ref.offsetHeight
+                  }
+                  let finalRect = rect
+                  if (el) {
+                    const others: Rect[] = windows
+                      .filter((o) => o.id !== w.id)
+                      .map((o) => ({ x: o.x, y: o.y, width: o.width, height: o.height }))
+                    finalRect = computeResizeSnap(dir, rect, others, el.clientWidth)
+                  }
+                  updateWindow(w.id, {
+                    x: finalRect.x,
+                    y: finalRect.y,
+                    width: finalRect.width,
+                    height: finalRect.height
+                  })
+                }}
+              >
+                <div className={windowClass} onMouseDown={() => focusWindow(w.id)}>
+                  {!presentation && (
+                    <div className={`${styles.titleBar} ${DRAG_HANDLE_CLASS}`}>
+                      <span className={styles.title}>{w.assignment?.name ?? 'empty window'}</span>
+                      <div className={styles.titleButtons}>
+                        {w.assignment && (
+                          <button
+                            className={styles.titleBtn}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              clearAssignment(w.id)
+                            }}
+                            title="clear content"
+                          >
+                            ⟲
+                          </button>
+                        )}
                         <button
                           className={styles.titleBtn}
                           onClick={(e) => {
                             e.stopPropagation()
-                            clearAssignment(w.id)
+                            removeWindow(w.id)
                           }}
-                          title="clear content"
+                          title="close window"
                         >
-                          ⟲
+                          ✕
                         </button>
-                      )}
-                      <button
-                        className={styles.titleBtn}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          removeWindow(w.id)
-                        }}
-                        title="close window"
-                      >
-                        ✕
-                      </button>
+                      </div>
                     </div>
+                  )}
+                  <div className={styles.body}>
+                    <MediaPane
+                      assignment={w.assignment}
+                      onAssign={(a) => assignWindow(w.id, a)}
+                    />
                   </div>
-                )}
-                <div className={styles.body}>
-                  <MediaPane
-                    assignment={w.assignment}
-                    onAssign={(a) => assignWindow(w.id, a)}
-                  />
                 </div>
-              </div>
-            </Rnd>
+              </Rnd>
             )
           })}
         </div>

@@ -18,11 +18,153 @@
   flex-shrink: 0;
 }
 
+/* Top-level media kind filter. Sits above search and sort: anything selected
+   here restricts the corpus every lower control sees, so you can pick
+   "Video" once and have folder-search, file-search, tree browsing all
+   respect it. Styled as a pill row so the active selection reads as a
+   strong mode-switch rather than a secondary toggle. */
+.mediaFilterBar {
+  display: flex;
+  gap: 4px;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+
+.mediaFilterPill {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 6px;
+  background: var(--color-bg-0);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-dim);
+  font-size: 11px;
+  font-family: inherit;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.mediaFilterPill:hover {
+  color: var(--color-text);
+  border-color: var(--color-border-strong);
+}
+
+.mediaFilterPillActive {
+  background: rgba(91, 140, 255, 0.12);
+  border-color: var(--color-accent, var(--color-border-strong));
+  color: var(--color-text);
+}
+
+.mediaFilterGlyph {
+  font-size: 10px;
+  opacity: 0.8;
+}
+
+/* Second-tier filter row: restrict the file list by user tag. Visually
+   lighter than the media-kind pills — it's a refinement on top of the
+   corpus the kind filter already established. Colors of A+ / S+ pills
+   track the tag chip colors so the mental model matches. */
+.tagFilterBar {
+  display: flex;
+  gap: 4px;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+
+.tagFilterPill {
+  flex: 1;
+  padding: 4px 6px;
+  background: var(--color-bg-0);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-dim);
+  font-size: 11px;
+  font-family: inherit;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.tagFilterPill:hover {
+  color: var(--color-text);
+  border-color: var(--color-border-strong);
+}
+
+/* Active state is stronger than the media-kind equivalent — fills the pill
+   with its color so "restricted view" is unmistakable at a glance. */
+.tagFilterPillActive.tagFilterPillAll {
+  background: var(--color-bg-2);
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+}
+
+.tagFilterPillActive.tagFilterPillAny {
+  background: rgba(148, 163, 184, 0.25);
+  border-color: rgba(148, 163, 184, 0.7);
+  color: rgb(226, 232, 240);
+}
+
+.tagFilterPillActive.tagFilterPillA {
+  background: rgba(91, 140, 255, 0.3);
+  border-color: rgba(91, 140, 255, 0.9);
+  color: rgb(191, 209, 255);
+}
+
+.tagFilterPillActive.tagFilterPillS {
+  background: rgba(250, 204, 21, 0.3);
+  border-color: rgb(250, 204, 21);
+  color: rgb(254, 240, 138);
+}
+
 .searchBar {
   position: relative;
   padding: var(--space-2) var(--space-3);
   border-bottom: 1px solid var(--color-border);
   flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.searchModeTabs {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  background: var(--color-bg-0);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+}
+
+.searchModeTab {
+  flex: 1;
+  padding: 4px 8px;
+  background: transparent;
+  border: none;
+  color: var(--color-text-dim);
+  font-size: 11px;
+  font-family: inherit;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  border-radius: calc(var(--radius-sm) - 2px);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.searchModeTab:hover {
+  color: var(--color-text);
+}
+
+.searchModeTabActive {
+  background: var(--color-bg-2);
+  color: var(--color-text);
 }
 
 .searchInput {
@@ -50,9 +192,10 @@
 
 .searchClear {
   position: absolute;
-  top: 50%;
+  /* Anchor to the input's vertical center: the input sits below the tabs
+     (~28px) + the flex column gap (var(--space-2)) + container padding. */
+  bottom: calc(var(--space-2) + 7px);
   right: calc(var(--space-3) + 6px);
-  transform: translateY(-50%);
   width: 16px;
   height: 16px;
   padding: 0;
@@ -192,6 +335,60 @@
   font-size: 10px;
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
+}
+
+/* User-applied tier tag. Three visual states: empty (dimmed dot placeholder),
+   A+ (blue — good keeper), S+ (gold — top shelf). Narrow fixed width so the
+   row layout doesn't shift when a tag changes. Sits between the filename and
+   size column; won't absorb row-level click/dblclick thanks to stopProp. */
+.tagBtn {
+  flex-shrink: 0;
+  width: 30px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: var(--radius-sm);
+  font-size: 10px;
+  font-weight: 700;
+  font-family: inherit;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.tagBtnEmpty {
+  background: transparent;
+  border: 1px dashed var(--color-border);
+  color: var(--color-text-dim);
+  opacity: 0.55;
+}
+
+.tagBtnEmpty:hover {
+  opacity: 1;
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+}
+
+.tagBtnA {
+  background: rgba(91, 140, 255, 0.2);
+  border: 1px solid rgba(91, 140, 255, 0.7);
+  color: rgb(147, 177, 255);
+}
+
+.tagBtnA:hover {
+  background: rgba(91, 140, 255, 0.35);
+}
+
+.tagBtnS {
+  background: rgba(250, 204, 21, 0.2);
+  border: 1px solid rgb(250, 204, 21);
+  color: rgb(253, 224, 71);
+}
+
+.tagBtnS:hover {
+  background: rgba(250, 204, 21, 0.35);
 }
 
 /* Right-aligned cluster: size on top, date on bottom. Two stacked muted

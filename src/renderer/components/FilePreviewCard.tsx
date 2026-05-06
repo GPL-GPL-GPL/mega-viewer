@@ -80,6 +80,11 @@ export default function FilePreviewCard({ anchor, streamUrl, loading, error }: P
       )
     }
     if (entry.mediaKind === 'video') {
+      // Seek to 0.1s on loadedmetadata: preload=metadata alone fetches the
+      // moov atom but never paints a frame, so the <video> shows as a black
+      // rectangle. Seeking forces the browser to decode the keyframe at that
+      // timestamp and display it as a still — essentially a self-generated
+      // poster, no extra bytes beyond what's already fetched.
       return (
         <video
           className={styles.media}
@@ -87,6 +92,13 @@ export default function FilePreviewCard({ anchor, streamUrl, loading, error }: P
           muted
           preload="metadata"
           playsInline
+          onLoadedMetadata={(e) => {
+            try {
+              e.currentTarget.currentTime = 0.1
+            } catch {
+              // Some codecs reject tiny seeks before buffering — non-fatal.
+            }
+          }}
         />
       )
     }

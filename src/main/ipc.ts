@@ -1,9 +1,10 @@
 import { ipcMain } from 'electron'
-import type { AuthStatus, FolderEntry, Layout, LoginResult } from '@shared/types'
+import type { AuthStatus, FileTag, FolderEntry, Layout, LoginResult, SearchMode, TagMap } from '@shared/types'
 import { getAuthManager } from './auth-manager'
 import { getMegaClient } from './mega-client'
 import { getStreamProxy } from './stream-proxy'
 import { getLayoutStore } from './layout-store'
+import { getTagStore } from './tag-store'
 import { getLogger, logError } from './logger'
 
 // Central registration of every IPC channel the preload bridge exposes.
@@ -64,8 +65,8 @@ export function registerIpc(): void {
   // Synchronous-ish substring search over the pre-built index. No API
   // traffic, no awaits that can fail — the handler is safe to call on
   // every keystroke.
-  ipcMain.handle('mega:search', (_e, query: string) => {
-    return getMegaClient().search(query)
+  ipcMain.handle('mega:search', (_e, query: string, mode?: SearchMode) => {
+    return getMegaClient().search(query, mode)
   })
 
   // ---------- layouts ----------
@@ -92,6 +93,16 @@ export function registerIpc(): void {
 
   ipcMain.handle('layouts:saveLastSession', async (_e, layout: Layout): Promise<void> => {
     getLayoutStore().saveLastSession(layout)
+  })
+
+  // ---------- tags ----------
+
+  ipcMain.handle('tags:list', async (): Promise<TagMap> => {
+    return getTagStore().list()
+  })
+
+  ipcMain.handle('tags:set', async (_e, nodeId: string, tag: FileTag | null): Promise<void> => {
+    getTagStore().set(nodeId, tag)
   })
 
   // ---------- log ----------

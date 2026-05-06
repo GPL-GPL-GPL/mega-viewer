@@ -12,6 +12,24 @@ export default function Workspace(): JSX.Element {
   const presentation = useAppStore((s) => s.presentation)
   const setAuth = useAppStore((s) => s.setAuth)
   const replaceAll = useAppStore((s) => s.replaceAll)
+  const hydrateTags = useAppStore((s) => s.hydrateTags)
+
+  // Pull the persisted tag map into the store once per session. Cheap —
+  // just a read of a small JSON file in the main process.
+  useEffect(() => {
+    let cancelled = false
+    window.api.tags
+      .list()
+      .then((tags) => {
+        if (!cancelled) hydrateTags(tags)
+      })
+      .catch((err) => {
+        window.api.log.error('tags:list failed', { err: String(err) })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [hydrateTags])
 
   // Auto-save the workspace as the "last session" whenever windows change.
   // Debounced via a 500 ms idle timer.

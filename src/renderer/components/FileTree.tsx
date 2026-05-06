@@ -8,7 +8,16 @@ import {
   useState,
   type DragEvent
 } from 'react'
-import type { FolderEntry, PaneAssignment, SearchEntry } from '@shared/types'
+import type {
+  FileTag,
+  FolderEntry,
+  MediaKindFilter,
+  PaneAssignment,
+  SearchEntry,
+  SearchMode,
+  TagFilter,
+  TagMap
+} from '@shared/types'
 import { useAppStore } from '../state/store'
 import FilePreviewCard, { type PreviewAnchor } from './FilePreviewCard'
 import styles from './FileTree.module.css'
@@ -18,21 +27,33 @@ import styles from './FileTree.module.css'
 // double-click spawns a new window with the file loaded.
 //
 // Hover preview: previewable file rows show an instant floating card on
-// hover. To make skimming feel instant (user explicitly traded startup
-// time for responsiveness), every folder runs a HiddenPreloaders pass as
-// soon as its children load: it eagerly fetches stream URLs into the
-// module-level cache AND mounts 0×0 <img>/<video preload="metadata">
-// elements off-screen so the browser decodes image bytes / video moov
-// atoms in the background. By the time the user's mouse arrives on a
-// row, the hover card just points at already-warm bytes.
-// The card lives in a body portal and is coordinated through HoverContext
-// so only one is ever mounted at a time.
+// hover. Instead of eagerly preloading every file in a folder (which
+// stalls hard on 200+ file folders thanks to the browser's 6-connection
+// per-origin cap), we prefetch a sliding ±PREFETCH_WINDOW window around
+// the hovered row — the files the user is most likely to hover next.
+// Hidden <img>/<video preload="metadata"> elements decode the bytes
+// off-screen so the visible hover card renders from warm cache.
 
 // Module-level URL cache — stream URLs are keyed by nodeId, derived from
 // an HMAC over a per-launch secret, so they're stable for the lifetime of
-// the main process. Populated eagerly by HiddenPreloaders and then read
+// the main process. Populated by the neighbor prefetcher and read
 // synchronously from onHoverStart for the instant path.
 const urlCache = new Map<string, string>()
+
+// How many rows above AND below the hovered row to prefetch. Set to 5 so
+// a cold hover warms 10 neighbors — small enough to stay under the 6-per-
+// origin HTTP cap with room for the hovered row itself, large enough to
+// cover the "user scans down a list" pattern.
+const PREFETCH_WINDOW = 5
+
+// Max hidden prefetch elements kept in the DOM at once. LRU-trimmed as
+// new neighbors arrive so a user scrolling through 200 files doesn't
+// accumulate 200 hidden <video> elements (each holding a decoder).
+const MAX_HIDDEN_PREFETCH = 30
+
+// Tracks nodeIds whose getStreamUrl fetch is already in flight OR done,
+// so re-hovering neighbors doesn't fire redundant IPC.
+const prefetchedSet = new Set<string>()
 
 // Tiny debounce so the mouse passing *through* a row on its way somewhere
 // else doesn't flash a preview. Was 350 ms to suppress fetches; now that
@@ -107,6 +128,40 @@ type SortMode = 'name' | 'sizeDesc' | 'sizeAsc' | 'dateDesc' | 'dateAsc'
 
 const SortContext = createContext<SortMode>('name')
 
+// Top-level restrictions applied to every file list this component renders —
+// root tree, each FolderNode's children, and flat search results. Folders
+// always pass through both filters so the user can still navigate structure;
+// files must satisfy BOTH filters (intersection, not union).
+interface FilterCtx {
+  mediaFilter: MediaKindFilter
+  tagFilter: TagFilter
+  tags: TagMap
+}
+
+const FilterContext = createContext<FilterCtx>({
+  mediaFilter: 'all',
+  tagFilter: 'all',
+  tags: {}
+})
+
+function matchesTagFilter(nodeId: string, tagFilter: TagFilter, tags: TagMap): boolean {
+  if (tagFilter === 'all') return true
+  const t = tags[nodeId]
+  if (tagFilter === 'any') return t !== undefined
+  return t === tagFilter
+}
+
+function applyFilters<T extends FolderEntry>(entries: T[], ctx: FilterCtx): T[] {
+  const { mediaFilter, tagFilter, tags } = ctx
+  if (mediaFilter === 'all' && tagFilter === 'all') return entries
+  return entries.filter((e) => {
+    if (e.kind === 'folder') return true
+    if (mediaFilter !== 'all' && e.mediaKind !== mediaFilter) return false
+    if (!matchesTagFilter(e.nodeId, tagFilter, tags)) return false
+    return true
+  })
+}
+
 function compareEntries(a: FolderEntry, b: FolderEntry, mode: SortMode): number {
   if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1
   switch (mode) {
@@ -130,6 +185,65 @@ function sortEntries(entries: FolderEntry[], mode: SortMode): FolderEntry[] {
   // Always copy: the array we receive may be the cached server-side listing
   // and mutating it would scramble its server-side order for other consumers.
   return [...entries].sort((a, b) => compareEntries(a, b, mode))
+}
+
+// Cycle order for the tag button click: untagged → A+ → S+ → untagged.
+// S+ being the top tier means a single click from unrated surfaces the
+// lower tier first (A+), matching the "I like this, but is it a keeper?"
+// progression of rewatching a clip.
+const TAG_CYCLE: Array<FileTag | null> = [null, 'A+', 'S+']
+
+function nextTag(current: FileTag | undefined): FileTag | null {
+  const idx = TAG_CYCLE.indexOf(current ?? null)
+  return TAG_CYCLE[(idx + 1) % TAG_CYCLE.length]
+}
+
+function TagButton({ nodeId }: { nodeId: string }): JSX.Element {
+  // Subscribe narrowly to just this file's tag so other files' tag changes
+  // don't re-render this row.
+  const tag = useAppStore((s) => s.tags[nodeId])
+  const setTag = useAppStore((s) => s.setTag)
+  const onClick = (e: React.MouseEvent): void => {
+    // Stop propagation so this click doesn't also trigger the row's
+    // dblclick-to-open or drag-start semantics.
+    e.stopPropagation()
+    e.preventDefault()
+    setTag(nodeId, nextTag(tag))
+  }
+  // Right-click clears the tag immediately — faster than cycling back
+  // through the full loop when the user wants to untag.
+  const onContextMenu = (e: React.MouseEvent): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (tag) setTag(nodeId, null)
+  }
+  const label = tag ?? '·'
+  const title = tag
+    ? `${tag} — click to cycle, right-click to clear`
+    : 'Click to tag (A+ → S+)'
+  const className = [
+    styles.tagBtn,
+    tag === 'S+' && styles.tagBtnS,
+    tag === 'A+' && styles.tagBtnA,
+    !tag && styles.tagBtnEmpty
+  ]
+    .filter(Boolean)
+    .join(' ')
+  return (
+    <button
+      type="button"
+      className={className}
+      onClick={onClick}
+      onContextMenu={onContextMenu}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
+      draggable={false}
+      title={title}
+      aria-label={title}
+    >
+      {label}
+    </button>
+  )
 }
 
 function FileRow({ entry, path }: { entry: FolderEntry; path?: string }): JSX.Element {
@@ -192,6 +306,7 @@ function FileRow({ entry, path }: { entry: FolderEntry; path?: string }): JSX.El
       ) : (
         <span className={styles.name}>{entry.name}</span>
       )}
+      <TagButton nodeId={entry.nodeId} />
       <div className={styles.metaStack}>
         <span className={styles.metaSize}>{formatSize(entry.size)}</span>
         {entry.timestamp && <span className={styles.metaDate}>{formatDate(entry.timestamp)}</span>}
@@ -200,67 +315,44 @@ function FileRow({ entry, path }: { entry: FolderEntry; path?: string }): JSX.El
   )
 }
 
-// HiddenPreloaders: for every previewable entry in `entries`, fetches the
-// stream URL into the module-level cache and mounts a 0×0 <img>/<video>
-// off-screen. The browser fetches and decodes in the background, so by
-// the time the user actually hovers a row the HTTP cache is already warm
-// and the preview card renders from memory instead of from a fresh
-// range-request through the stream proxy.
-//
-// The component is rendered unconditionally (not gated on `expanded`) so
-// preloading survives collapse/expand and persists as long as the owning
-// FolderNode stays mounted.
-function HiddenPreloaders({ entries }: { entries: FolderEntry[] }): JSX.Element {
-  type Item = { nodeId: string; url: string; kind: 'image' | 'video' }
-  const [items, setItems] = useState<Item[]>([])
+// Search-only row for a folder match. Folders can't be dragged into a window
+// and have no preview — this is purely informational, showing name, path,
+// and recursive size so the user can judge "is this the right folder". No
+// click action yet: to navigate to it the user clears the search and walks
+// the tree (folders don't have a cheap "reveal in tree" primitive today).
+function FolderResultRow({ entry, path }: { entry: FolderEntry; path: string }): JSX.Element {
+  return (
+    <div
+      className={`${styles.row} ${styles.folder} ${styles.rowWithPath}`}
+      title={path ? `${path}/${entry.name}` : entry.name}
+    >
+      <span className={styles.glyph}>{kindGlyph(entry)}</span>
+      <div className={styles.nameWithPath}>
+        <span className={styles.name}>{entry.name}</span>
+        <span className={styles.pathHint}>{path || 'Cloud Drive'}</span>
+      </div>
+      <div className={styles.metaStack}>
+        {entry.size > 0 && <span className={styles.metaSize}>{formatSize(entry.size)}</span>}
+        {entry.timestamp && <span className={styles.metaDate}>{formatDate(entry.timestamp)}</span>}
+      </div>
+    </div>
+  )
+}
 
-  useEffect(() => {
-    const previewables = entries.filter(
-      (e) => e.kind === 'file' && (e.mediaKind === 'image' || e.mediaKind === 'video')
-    )
+// Hidden element used to warm the browser decoder for a single neighbor.
+// Kept in an LRU list (most-recent-first) capped at MAX_HIDDEN_PREFETCH
+// so sweeping through a long folder doesn't leak decoder memory.
+interface PrefetchItem {
+  nodeId: string
+  url: string
+  kind: 'image' | 'video'
+}
 
-    // Seed synchronously from whatever is already in the module cache, so
-    // a remounted FolderNode (e.g. parent collapsed and re-expanded) gets
-    // its hidden elements back immediately without waiting on IPC.
-    const seeded: Item[] = []
-    for (const entry of previewables) {
-      const cached = urlCache.get(entry.nodeId)
-      if (cached) {
-        seeded.push({ nodeId: entry.nodeId, url: cached, kind: entry.mediaKind as 'image' | 'video' })
-      }
-    }
-    setItems(seeded)
-
-    const toFetch = previewables.filter((e) => !urlCache.has(e.nodeId))
-    if (toFetch.length === 0) return
-
-    let cancelled = false
-    const accumulated = [...seeded]
-    ;(async () => {
-      for (const entry of toFetch) {
-        if (cancelled) return
-        try {
-          const url = await window.api.mega.getStreamUrl(entry.nodeId)
-          if (cancelled) return
-          urlCache.set(entry.nodeId, url)
-          accumulated.push({
-            nodeId: entry.nodeId,
-            url,
-            kind: entry.mediaKind as 'image' | 'video'
-          })
-          setItems([...accumulated])
-        } catch {
-          // A single preload failure is non-fatal — skip and continue.
-          // The hover path will retry on demand if the user lands on this row.
-        }
-      }
-    })()
-
-    return () => {
-      cancelled = true
-    }
-  }, [entries])
-
+// NeighborPrefetchHidden: mounts 0×0 <img>/<video> elements for the
+// current prefetch set so the browser actually decodes the bytes
+// (including a first frame, via seek-to-0.1 for videos) instead of
+// just holding them in the HTTP cache unrendered.
+function NeighborPrefetchHidden({ items }: { items: PrefetchItem[] }): JSX.Element {
   return (
     <div
       aria-hidden="true"
@@ -276,7 +368,20 @@ function HiddenPreloaders({ entries }: { entries: FolderEntry[] }): JSX.Element 
         it.kind === 'image' ? (
           <img key={it.nodeId} src={it.url} alt="" />
         ) : (
-          <video key={it.nodeId} src={it.url} muted preload="metadata" playsInline />
+          <video
+            key={it.nodeId}
+            src={it.url}
+            muted
+            preload="metadata"
+            playsInline
+            onLoadedMetadata={(e) => {
+              try {
+                e.currentTarget.currentTime = 0.1
+              } catch {
+                // Non-fatal — some codecs reject pre-buffer seeks.
+              }
+            }}
+          />
         )
       )}
     </div>
@@ -296,12 +401,15 @@ function FolderRow({
 }): JSX.Element {
   const expanded = state?.expanded ?? false
   const sortMode = useContext(SortContext)
-  // Sort each folder's children at render time using the live sort mode.
-  // The list itself is the cached server response, so this is cheap and
-  // re-runs only when sortMode or state.children change.
+  const filterCtx = useContext(FilterContext)
+  // Sort each folder's children at render time using the live sort mode,
+  // then apply media + tag filters on top. The list itself is the cached
+  // server response, so this is cheap and re-runs only when an input
+  // actually changes.
   const sortedChildren = useMemo(
-    () => (state?.loaded ? sortEntries(state.children, sortMode) : []),
-    [state?.loaded, state?.children, sortMode]
+    () =>
+      state?.loaded ? applyFilters(sortEntries(state.children, sortMode), filterCtx) : [],
+    [state?.loaded, state?.children, sortMode, filterCtx]
   )
   return (
     <>
@@ -358,6 +466,22 @@ function FolderNode({ entry, depth }: { entry: FolderEntry; depth: number }): JS
     children: [],
     expanded: false
   })
+  const registry = useContext(ExpandedFolderContext)
+
+  // Publish this folder's live state into the registry so FileTree can walk
+  // the visible tree top-down when it needs flat order for neighbor prefetch.
+  // Clean up on unmount so a collapsed branch doesn't linger.
+  useEffect(() => {
+    if (!registry) return
+    registry.set(entry.nodeId, {
+      children: state.children,
+      loaded: state.loaded,
+      expanded: state.expanded
+    })
+    return () => {
+      registry.delete(entry.nodeId)
+    }
+  }, [registry, entry.nodeId, state.children, state.loaded, state.expanded])
 
   const toggle = useCallback(async (): Promise<void> => {
     setState((s) => ({ ...s, expanded: !s.expanded }))
@@ -372,13 +496,22 @@ function FolderNode({ entry, depth }: { entry: FolderEntry; depth: number }): JS
     }
   }, [state.loaded, state.loading, entry.nodeId])
 
-  return (
-    <>
-      <FolderRow entry={entry} depth={depth} state={state} onToggle={toggle} />
-      <HiddenPreloaders entries={state.children} />
-    </>
-  )
+  return <FolderRow entry={entry} depth={depth} state={state} onToggle={toggle} />
 }
+
+// Context that exposes each FolderNode's currently-loaded children up to
+// FileTree, so the top-level flat-order walk can see every expanded branch
+// without re-querying. Each FolderNode publishes its children+expanded
+// flag; FileTree reads via a ref for cheap access from the hover handler.
+interface ExpandedFolderInfo {
+  children: FolderEntry[]
+  loaded: boolean
+  expanded: boolean
+}
+
+type ExpandedFolderRegistry = Map<string, ExpandedFolderInfo>
+
+const ExpandedFolderContext = createContext<ExpandedFolderRegistry | null>(null)
 
 interface HoverState {
   anchor: PreviewAnchor
@@ -393,13 +526,38 @@ export default function FileTree(): JSX.Element {
   const [root, setRoot] = useState<FolderEntry[]>([])
   const [hover, setHover] = useState<HoverState | null>(null)
   const [query, setQuery] = useState('')
+  const [searchMode, setSearchMode] = useState<SearchMode>('files')
+  const [mediaFilter, setMediaFilter] = useState<MediaKindFilter>('all')
+  const [tagFilter, setTagFilter] = useState<TagFilter>('all')
   const [results, setResults] = useState<SearchEntry[]>([])
   const [sortMode, setSortMode] = useState<SortMode>('name')
+  // Live view of the tag map from the global store so the filter re-applies
+  // the moment the user tags or untags a file.
+  const tags = useAppStore((s) => s.tags)
 
   // Track the currently-pending hover so an in-flight URL fetch can decide
   // whether its result is still relevant when it resolves.
   const pendingTimerRef = useRef<number | null>(null)
   const activeNodeIdRef = useRef<string | null>(null)
+
+  // Shared registry populated by every FolderNode. Walked at hover time
+  // to build the flat visible order so we can pick the right ±5 neighbors.
+  // Held in a ref (not state) because we never want this map to trigger a
+  // re-render — it's consumed only imperatively from onHoverStart.
+  const folderRegistryRef = useRef<ExpandedFolderRegistry>(new Map())
+
+  // LRU of prefetched neighbors currently mounted as hidden <img>/<video>
+  // so the browser keeps their decoded bytes warm. State (not ref) because
+  // it drives the NeighborPrefetchHidden render tree.
+  const [prefetchItems, setPrefetchItems] = useState<PrefetchItem[]>([])
+
+  // Snapshots of sort + filter used by the flat-order walk. Reading them
+  // from refs means the walk doesn't need to be a React hook itself.
+  const sortModeRef = useRef<SortMode>('name')
+  const filterCtxRef = useRef<FilterCtx>({ mediaFilter: 'all', tagFilter: 'all', tags: {} })
+  const rootEntriesRef = useRef<FolderEntry[]>([])
+  const resultsRef = useRef<SearchEntry[]>([])
+  const searchActiveRef = useRef(false)
 
   useEffect(() => {
     let cancelled = false
@@ -440,7 +598,7 @@ export default function FileTree(): JSX.Element {
     }
     let cancelled = false
     window.api.mega
-      .search(trimmed)
+      .search(trimmed, searchMode)
       .then((entries) => {
         if (cancelled) return
         setResults(entries)
@@ -455,40 +613,125 @@ export default function FileTree(): JSX.Element {
     return () => {
       cancelled = true
     }
-  }, [query])
+  }, [query, searchMode])
 
-  const onHoverStart = useCallback((entry: FolderEntry, rect: DOMRect): void => {
-    if (pendingTimerRef.current) window.clearTimeout(pendingTimerRef.current)
-    activeNodeIdRef.current = entry.nodeId
-
-    const anchor: PreviewAnchor = {
-      entry,
-      rowRight: rect.right,
-      rowTop: rect.top
+  // Walk the currently-visible file list in top-down render order,
+  // returning only previewable (image/video) entries. Expensive walks are
+  // rare — only runs on hover — so we accept the cost of iterating the
+  // tree each time in exchange for always-correct ordering regardless of
+  // which folders the user has since expanded or collapsed.
+  const buildVisibleFiles = useCallback((): FolderEntry[] => {
+    const out: FolderEntry[] = []
+    const pushIfPreviewable = (entry: FolderEntry): void => {
+      if (entry.kind !== 'file') return
+      if (entry.mediaKind !== 'image' && entry.mediaKind !== 'video') return
+      out.push(entry)
     }
-
-    // Instant path: URL already cached from a previous hover.
-    const cached = urlCache.get(entry.nodeId)
-    if (cached) {
-      setHover({ anchor, streamUrl: cached, loading: false, error: null })
-      return
+    if (searchActiveRef.current) {
+      const sorted = applyFilters(
+        sortEntries(resultsRef.current, sortModeRef.current),
+        filterCtxRef.current
+      )
+      for (const e of sorted) pushIfPreviewable(e)
+      return out
     }
-
-    pendingTimerRef.current = window.setTimeout(async () => {
-      pendingTimerRef.current = null
-      setHover({ anchor, streamUrl: null, loading: true, error: null })
-      try {
-        const url = await window.api.mega.getStreamUrl(entry.nodeId)
-        // Stale: user moved off this row before the URL came back.
-        if (activeNodeIdRef.current !== entry.nodeId) return
-        urlCache.set(entry.nodeId, url)
-        setHover({ anchor, streamUrl: url, loading: false, error: null })
-      } catch (err) {
-        if (activeNodeIdRef.current !== entry.nodeId) return
-        setHover({ anchor, streamUrl: null, loading: false, error: String(err) })
+    const walk = (entries: FolderEntry[]): void => {
+      const sorted = applyFilters(sortEntries(entries, sortModeRef.current), filterCtxRef.current)
+      for (const e of sorted) {
+        if (e.kind === 'file') {
+          pushIfPreviewable(e)
+          continue
+        }
+        const info = folderRegistryRef.current.get(e.nodeId)
+        if (info?.expanded && info.loaded) walk(info.children)
       }
-    }, HOVER_DELAY_MS)
+    }
+    walk(rootEntriesRef.current)
+    return out
   }, [])
+
+  // Kick off stream-URL fetches for neighbors that aren't already cached
+  // or in flight. Fires in parallel (no await-in-loop) so the browser's
+  // 6-connection cap is the limit, not serialization. As URLs resolve
+  // we prepend the new hidden <img>/<video> entries to the LRU list.
+  const prefetchNeighbors = useCallback(
+    (hoveredId: string) => {
+      const visible = buildVisibleFiles()
+      const idx = visible.findIndex((e) => e.nodeId === hoveredId)
+      if (idx === -1) return
+      const start = Math.max(0, idx - PREFETCH_WINDOW)
+      const end = Math.min(visible.length, idx + PREFETCH_WINDOW + 1)
+      for (let i = start; i < end; i++) {
+        if (i === idx) continue
+        const entry = visible[i]
+        if (prefetchedSet.has(entry.nodeId)) continue
+        prefetchedSet.add(entry.nodeId)
+        const kind: 'image' | 'video' = entry.mediaKind === 'video' ? 'video' : 'image'
+        const apply = (url: string): void => {
+          urlCache.set(entry.nodeId, url)
+          setPrefetchItems((prev) => {
+            if (prev.some((p) => p.nodeId === entry.nodeId)) return prev
+            const next = [{ nodeId: entry.nodeId, url, kind }, ...prev]
+            return next.length > MAX_HIDDEN_PREFETCH ? next.slice(0, MAX_HIDDEN_PREFETCH) : next
+          })
+        }
+        const cached = urlCache.get(entry.nodeId)
+        if (cached) {
+          apply(cached)
+          continue
+        }
+        window.api.mega
+          .getStreamUrl(entry.nodeId)
+          .then(apply)
+          .catch(() => {
+            // Failure is non-fatal; drop it from the "already tried" set so
+            // a direct hover can retry on demand.
+            prefetchedSet.delete(entry.nodeId)
+          })
+      }
+    },
+    [buildVisibleFiles]
+  )
+
+  const onHoverStart = useCallback(
+    (entry: FolderEntry, rect: DOMRect): void => {
+      if (pendingTimerRef.current) window.clearTimeout(pendingTimerRef.current)
+      activeNodeIdRef.current = entry.nodeId
+
+      const anchor: PreviewAnchor = {
+        entry,
+        rowRight: rect.right,
+        rowTop: rect.top
+      }
+
+      // Prefetch neighbors regardless of cache status for the hovered item
+      // — this is what keeps the NEXT hover instant.
+      prefetchNeighbors(entry.nodeId)
+
+      // Instant path: URL already cached from a previous hover or prefetch.
+      const cached = urlCache.get(entry.nodeId)
+      if (cached) {
+        setHover({ anchor, streamUrl: cached, loading: false, error: null })
+        return
+      }
+
+      pendingTimerRef.current = window.setTimeout(async () => {
+        pendingTimerRef.current = null
+        setHover({ anchor, streamUrl: null, loading: true, error: null })
+        try {
+          const url = await window.api.mega.getStreamUrl(entry.nodeId)
+          // Stale: user moved off this row before the URL came back.
+          if (activeNodeIdRef.current !== entry.nodeId) return
+          urlCache.set(entry.nodeId, url)
+          setHover({ anchor, streamUrl: url, loading: false, error: null })
+        } catch (err) {
+          if (activeNodeIdRef.current !== entry.nodeId) return
+          setHover({ anchor, streamUrl: null, loading: false, error: String(err) })
+        }
+      }, HOVER_DELAY_MS)
+    },
+    [prefetchNeighbors]
+  )
 
   const onHoverEnd = useCallback((): void => {
     if (pendingTimerRef.current) {
@@ -504,7 +747,22 @@ export default function FileTree(): JSX.Element {
     [onHoverStart, onHoverEnd]
   )
 
-  const sortedRoot = useMemo(() => sortEntries(root, sortMode), [root, sortMode])
+  const filterCtx = useMemo<FilterCtx>(
+    () => ({ mediaFilter, tagFilter, tags }),
+    [mediaFilter, tagFilter, tags]
+  )
+
+  const sortedRoot = useMemo(
+    () => applyFilters(sortEntries(root, sortMode), filterCtx),
+    [root, sortMode, filterCtx]
+  )
+
+  // Keep the hover-handler's ref snapshots in sync with the live state so
+  // buildVisibleFiles walks the same view the user is looking at.
+  sortModeRef.current = sortMode
+  filterCtxRef.current = filterCtx
+  rootEntriesRef.current = root
+  resultsRef.current = results
 
   const content = useMemo(() => {
     if (loading) return <div className={styles.status}>loading your drive...</div>
@@ -522,13 +780,15 @@ export default function FileTree(): JSX.Element {
   }, [loading, error, sortedRoot])
 
   const searchActive = query.trim().length > 0
+  searchActiveRef.current = searchActive
 
-  // Search results are sorted with the same comparator. Folders are filtered
-  // out by the main process, so the kind-grouping branch is a no-op here —
-  // we still call sortEntries for consistency with the tree path.
+  // Search results sort with the same comparator, then pass through both
+  // filters. Filters never hide folders, so folder-search results come
+  // through intact regardless of selected media kind or tag — this matches
+  // the user flow of "find a folder whose contents are S+ videos".
   const sortedResults = useMemo(
-    () => sortEntries(results, sortMode) as SearchEntry[],
-    [results, sortMode]
+    () => applyFilters(sortEntries(results, sortMode), filterCtx) as SearchEntry[],
+    [results, sortMode, filterCtx]
   )
 
   const searchContent = useMemo(() => {
@@ -543,7 +803,11 @@ export default function FileTree(): JSX.Element {
         </div>
         {sortedResults.map((entry) => (
           <div key={entry.nodeId} style={{ paddingLeft: 8 }}>
-            <FileRow entry={entry} path={entry.path} />
+            {entry.kind === 'folder' ? (
+              <FolderResultRow entry={entry} path={entry.path} />
+            ) : (
+              <FileRow entry={entry} path={entry.path} />
+            )}
           </div>
         ))}
       </>
@@ -553,13 +817,86 @@ export default function FileTree(): JSX.Element {
   return (
     <HoverContext.Provider value={hoverHandlers}>
      <SortContext.Provider value={sortMode}>
+      <FilterContext.Provider value={filterCtx}>
+      <ExpandedFolderContext.Provider value={folderRegistryRef.current}>
       <div className={styles.container}>
         <div className={styles.header}>Cloud Drive</div>
+        <div className={styles.mediaFilterBar} role="tablist" aria-label="Media kind filter">
+          {(
+            [
+              { value: 'all', label: 'All', glyph: '◉' },
+              { value: 'video', label: 'Video', glyph: '▶' },
+              { value: 'image', label: 'Image', glyph: '🖼' },
+              { value: 'audio', label: 'Audio', glyph: '♪' }
+            ] as Array<{ value: MediaKindFilter; label: string; glyph: string }>
+          ).map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              role="tab"
+              aria-selected={mediaFilter === opt.value}
+              className={`${styles.mediaFilterPill} ${mediaFilter === opt.value ? styles.mediaFilterPillActive : ''}`}
+              onClick={() => setMediaFilter(opt.value)}
+              title={opt.value === 'all' ? 'Show all files' : `Show only ${opt.label.toLowerCase()} files`}
+            >
+              <span className={styles.mediaFilterGlyph}>{opt.glyph}</span>
+              {opt.label}
+            </button>
+          ))}
+        </div>
+        <div className={styles.tagFilterBar} role="tablist" aria-label="Tag filter">
+          {(
+            [
+              { value: 'all', label: 'All', cls: styles.tagFilterPillAll },
+              { value: 'any', label: 'Tagged', cls: styles.tagFilterPillAny },
+              { value: 'A+', label: 'A+', cls: styles.tagFilterPillA },
+              { value: 'S+', label: 'S+', cls: styles.tagFilterPillS }
+            ] as Array<{ value: TagFilter; label: string; cls: string }>
+          ).map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              role="tab"
+              aria-selected={tagFilter === opt.value}
+              className={`${styles.tagFilterPill} ${opt.cls} ${tagFilter === opt.value ? styles.tagFilterPillActive : ''}`}
+              onClick={() => setTagFilter(opt.value)}
+              title={
+                opt.value === 'all'
+                  ? 'Show all files regardless of tag'
+                  : opt.value === 'any'
+                    ? 'Show only files that have any tag'
+                    : `Show only ${opt.value}-tagged files`
+              }
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
         <div className={styles.searchBar}>
+          <div className={styles.searchModeTabs} role="tablist" aria-label="Search scope">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={searchMode === 'files'}
+              className={`${styles.searchModeTab} ${searchMode === 'files' ? styles.searchModeTabActive : ''}`}
+              onClick={() => setSearchMode('files')}
+            >
+              Files
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={searchMode === 'folders'}
+              className={`${styles.searchModeTab} ${searchMode === 'folders' ? styles.searchModeTabActive : ''}`}
+              onClick={() => setSearchMode('folders')}
+            >
+              Folders
+            </button>
+          </div>
           <input
             type="text"
             className={styles.searchInput}
-            placeholder="Search files..."
+            placeholder={searchMode === 'folders' ? 'Search folders...' : 'Search files...'}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             spellCheck={false}
@@ -594,17 +931,12 @@ export default function FileTree(): JSX.Element {
         </div>
         <div className={styles.scroll}>
           {/* Keep both views mounted and toggle with display so the tree's
-              expand state and per-folder preload caches survive searches. */}
-          <div style={{ display: searchActive ? 'none' : 'block' }}>
-            {content}
-            <HiddenPreloaders entries={root} />
-          </div>
-          <div style={{ display: searchActive ? 'block' : 'none' }}>
-            {searchContent}
-            <HiddenPreloaders entries={results} />
-          </div>
+              expand state survives searches. */}
+          <div style={{ display: searchActive ? 'none' : 'block' }}>{content}</div>
+          <div style={{ display: searchActive ? 'block' : 'none' }}>{searchContent}</div>
         </div>
       </div>
+      <NeighborPrefetchHidden items={prefetchItems} />
       {hover && (
         <FilePreviewCard
           anchor={hover.anchor}
@@ -613,6 +945,8 @@ export default function FileTree(): JSX.Element {
           error={hover.error}
         />
       )}
+      </ExpandedFolderContext.Provider>
+      </FilterContext.Provider>
      </SortContext.Provider>
     </HoverContext.Provider>
   )

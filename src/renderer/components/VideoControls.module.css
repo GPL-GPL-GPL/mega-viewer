@@ -1,0 +1,135 @@
+/* Custom video controls: replaces native <video controls> so we can overlay
+   draggable A/B loop handles on the scrubber. Style mirrors iOS's trim UI —
+   a yellow box around the loop range with vertical grips on each end. */
+.controls {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.75) 0%, rgba(0, 0, 0, 0) 100%);
+  opacity: 0;
+  transition: opacity 120ms ease;
+  outline: none;
+  z-index: 2;
+}
+
+.controls:focus-within,
+.controls:hover {
+  opacity: 1;
+}
+
+/* Parent <.pane> controls visibility too — hover anywhere on the video
+   reveals the bar. */
+:global(.pane:hover) .controls {
+  opacity: 1;
+}
+
+.track {
+  position: relative;
+  flex: 1;
+  height: 24px;
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 4px;
+  cursor: pointer;
+  touch-action: none;
+  min-width: 80px;
+}
+
+.progress {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  background: rgba(255, 255, 255, 0.22);
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+/* The highlighted A→B loop region — extends slightly above and below the
+   track so it reads as a distinct "trim box" over the scrubber. */
+.loopRange {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  background: rgba(250, 204, 21, 0.22);
+  border-top: 3px solid rgb(250, 204, 21);
+  border-bottom: 3px solid rgb(250, 204, 21);
+  pointer-events: none;
+  box-sizing: border-box;
+}
+
+.handle {
+  position: absolute;
+  top: -5px;
+  bottom: -5px;
+  width: 12px;
+  margin-left: -6px;
+  background: rgb(250, 204, 21);
+  border-radius: 3px;
+  cursor: ew-resize;
+  touch-action: none;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.handle::after {
+  content: '';
+  width: 2px;
+  height: 12px;
+  background: rgba(0, 0, 0, 0.45);
+  border-radius: 1px;
+}
+
+.handle:hover {
+  background: rgb(253, 224, 71);
+}
+
+.cursor {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  background: white;
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.time {
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.buttons {
+  display: flex;
+  gap: 4px;
+}
+
+.iconBtn {
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: white;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.iconBtn:hover {
+  background: rgba(0, 0, 0, 0.85);
+  border-color: rgb(250, 204, 21);
+}

@@ -34,9 +34,10 @@
   font-size: 11px;
 }
 
-/* The canvas is a positioned container so Rnd children can use absolute
-   coordinates. Overflow hidden so a dropped window can't push past the
-   frame and scrollbars don't appear mid-drag. */
+/* The canvas is the scrollable viewport. Overflow-y:auto gives us the
+   "infinite canvas" feel — the inner .content layer grows tall as windows
+   move further down, and the user scrolls to reach the empty area beneath
+   the lowest window. */
 .canvas {
   flex: 1;
   min-height: 0;
@@ -47,37 +48,32 @@
     var(--color-bg-1);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 /* Presentation mode: pure black stage, no border/radius, no ambient gradient.
-   Combined with canvas fullscreen this gives a distraction-free backdrop. */
+   Fullscreen + native scroll lets the user flip through their mix at its
+   authored pixel size — the canvas isn't scaled to fit, so a small window
+   stays small and the arrangement is revealed by scrolling. */
 .canvasPresent {
   background: #000;
   border: none;
   border-radius: 0;
 }
 
-/* Non-presentation wrapper around the Rnds: transparent passthrough so Rnd
-   still sees the canvas as its bounds parent. */
-.scalerFlat {
-  position: absolute;
-  inset: 0;
-}
-
-/* Presentation wrapper: fixed pixel size (captured from the canvas at enter
-   time), positioned at origin, transform-scaled to fill the fullscreen
-   canvas while preserving the authored layout proportions. */
-.scaler {
-  position: absolute;
-  top: 0;
-  left: 0;
+/* Inner content layer: relative so child Rnds position against its origin,
+   with an inline-set height that grows with the windows. Width fills the
+   canvas so horizontal snap lines (left/right edges) still make sense. */
+.content {
+  position: relative;
+  width: 100%;
 }
 
 /* Floating exit pill visible only in presentation mode. Unobtrusive but
    discoverable — fades in on canvas hover. */
 .exitPill {
-  position: absolute;
+  position: fixed;
   top: 12px;
   right: 12px;
   z-index: 99999;
@@ -101,9 +97,14 @@
   background: rgba(0, 0, 0, 0.85);
 }
 
+/* Anchored to the top of the content layer with an explicit height set
+   inline to the canvas viewport height — otherwise centering inside a tall
+   scrollable content layer would push the prompt off-screen. */
 .empty {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
