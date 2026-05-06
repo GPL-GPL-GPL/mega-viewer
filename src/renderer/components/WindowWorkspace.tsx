@@ -149,14 +149,16 @@ export default function WindowWorkspace(): JSX.Element {
   const canvasRef = useRef<HTMLDivElement>(null)
   const scalerRef = useRef<HTMLDivElement>(null)
   const [activeDrag, setActiveDrag] = useState<{ id: string; x: number; y: number } | null>(null)
-  // Track viewport height so min-height on the content can fill the canvas
-  // even when no windows have been added yet.
   const [viewportHeight, setViewportHeight] = useState(0)
-  // Reflects whether at least one video in the canvas is currently playing;
-  // drives the play/pause-all button's label and icon. Tracked via a
-  // document-level capture listener rather than a ref registry so it
-  // trivially picks up videos that MediaPane creates/destroys over time.
   const [anyPlaying, setAnyPlaying] = useState(false)
+  // Last observed canvas width. Stored in a ref so the ResizeObserver
+  // callback can read it without triggering re-renders or stale closure issues.
+  const canvasWidthRef = useRef(0)
+  // Mirror windows into a ref for the same reason — we read inside the
+  // ResizeObserver but don't want it in the dependency array (which would
+  // re-register the observer on every window state change).
+  const windowsRef = useRef(windows)
+  windowsRef.current = windows
 
   // Reconcile anyPlaying by polling the DOM. Video elements don't bubble
   // 'play'/'pause' by default so a capture-phase listener would need to
@@ -206,11 +208,28 @@ export default function WindowWorkspace(): JSX.Element {
   useEffect(() => {
     const el = canvasRef.current
     if (!el) return
-    setViewportHeight(el.clientHeight)
-    const ro = new ResizeObserver(() => setViewportHeight(el.clientHeight))
+    const update = (): void => {
+      setViewportHeight(el.clientHeight)
+      const newWidth = el.clientWidth
+      const prev = canvasWidthRef.current
+      if (prev > 0 && newWidth !== prev && windowsRef.current.length > 0) {
+        const k = newWidth / prev
+        for (const w of windowsRef.current) {
+          updateWindow(w.id, {
+            x: Math.round(w.x * k),
+            y: Math.round(w.y * k),
+            width: Math.max(MIN_SIZE.width, Math.round(w.width * k)),
+            height: Math.max(MIN_SIZE.height, Math.round(w.height * k))
+          })
+        }
+      }
+      canvasWidthRef.current = newWidth
+    }
+    update()
+    const ro = new ResizeObserver(update)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [])
+  }, [updateWindow])
 
   // Content height = furthest window bottom + buffer, floored to viewport
   // height so there's always at least one screen of empty canvas.
