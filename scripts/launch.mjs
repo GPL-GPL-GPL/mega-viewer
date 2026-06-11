@@ -35,10 +35,16 @@ const resolved = candidates.find((p) => existsSync(p)) ?? cmd
 // Windows needs shell:true to execute .cmd wrappers, but on Windows
 // DEP0190 only fires when args contain shell metacharacters. Our args are
 // simple tokens so this is safe. On POSIX we call the binary directly.
-const child = spawn(resolved, rest, {
+// When shell:true, spawn concatenates the command into a string that cmd.exe
+// re-parses on spaces. A resolved path like "C:\Gabes Claude Home\...\foo.cmd"
+// would be split at the first space, so quote it to keep it a single token.
+const useShell = isWin && resolved.endsWith('.cmd')
+const command = useShell ? `"${resolved}"` : resolved
+
+const child = spawn(command, rest, {
   env,
   stdio: 'inherit',
-  shell: isWin && resolved.endsWith('.cmd')
+  shell: useShell
 })
 
 child.on('exit', (code, signal) => {
