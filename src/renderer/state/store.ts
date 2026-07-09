@@ -26,6 +26,12 @@ export interface AppState {
   // only the media (in its bezel-like window frame) is visible. Usually
   // paired with canvas fullscreen.
   presentation: boolean
+  // The canvas width the current session's window coordinates are authored
+  // in — the reference at which the arrangement renders at scale 1. Null
+  // until calibrated (fresh or legacy session) to the first observed canvas
+  // width. Persisted with the session so a layout always renders as authored
+  // at its own reference width and scales uniformly at any other width.
+  baseWidth: number | null
   // Persisted user tags — hydrated from main process on login.
   tags: TagMap
   // Folder nodeId -> distinct tags on descendant files, computed by main.
@@ -52,7 +58,16 @@ export interface AppState {
   // full lane list — used when persisting the session.
   collectLanes: () => { lanes: LaneSnapshot[]; activeLane: number }
   // Restore a persisted multi-lane session (or a single-lane fallback).
-  restoreSession: (lanes: LaneSnapshot[] | undefined, activeLane: number | undefined) => void
+  // baseWidth travels with the layout so it renders at scale 1 at its own
+  // authoring width; undefined for legacy layouts (caller calibrates later).
+  restoreSession: (
+    lanes: LaneSnapshot[] | undefined,
+    activeLane: number | undefined,
+    baseWidth?: number
+  ) => void
+  // Set the authoring-reference width only if not already calibrated. Called
+  // once with the first observed canvas width for fresh/legacy sessions.
+  calibrateBaseWidth: (width: number) => void
   setPresentation: (value: boolean) => void
   hydrateTags: (tags: TagMap) => void
   setTag: (nodeId: string, tag: FileTag | null) => void
@@ -78,6 +93,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   lanes: [{ windows: [], nextId: 1, topZ: 1 }],
   activeLane: 0,
   presentation: false,
+  baseWidth: null,
   tags: {},
   folderTagSummary: {},
 
@@ -235,7 +251,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     return { lanes, activeLane: s.activeLane }
   },
 
-  restoreSession: (lanes, activeLane) => {
+  restoreSession: (lanes, activeLane, baseWidth) => {
     // Fall back to the single lane already in state when there's nothing to
     // restore (fresh install, or a legacy last-session with no lanes).
     if (!lanes || lanes.length === 0) return
@@ -246,9 +262,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeLane: idx,
       windows: active.windows ?? [],
       nextId: active.nextId ?? 1,
-      topZ: active.topZ ?? 1
+      topZ: active.topZ ?? 1,
+      // Adopt the layout's authoring width when it carries one; otherwise
+      // leave calibration to the workspace (a legacy layout with no baseWidth
+      // renders as-authored at whatever width it first opens at).
+      ...(baseWidth != null ? { baseWidth } : {})
     })
   },
+
+  calibrateBaseWidth: (width) =>
+    set((s) => (s.baseWidth == null && width > 0 ? { baseWidth: width } : {})),
 
   setPresentation: (value) => set({ presentation: value }),
 

@@ -10,6 +10,7 @@ export default function PresetsBar(): JSX.Element {
   const replaceAll = useAppStore((s) => s.replaceAll)
   const collectLanes = useAppStore((s) => s.collectLanes)
   const restoreSession = useAppStore((s) => s.restoreSession)
+  const baseWidth = useAppStore((s) => s.baseWidth)
 
   const [presets, setPresets] = useState<string[]>([])
   const [selected, setSelected] = useState('')
@@ -38,7 +39,7 @@ export default function PresetsBar(): JSX.Element {
           // Multi-lane presets restore every canvas; older single-lane
           // presets (only `windows`) drop into the active lane as before.
           if (layout.lanes && layout.lanes.length > 0) {
-            restoreSession(layout.lanes, layout.activeLane)
+            restoreSession(layout.lanes, layout.activeLane, layout.baseWidth)
           } else {
             replaceAll(layout.windows ?? [])
           }
@@ -62,7 +63,8 @@ export default function PresetsBar(): JSX.Element {
       windows: allLanes[active]?.windows ?? [],
       lanes: allLanes,
       activeLane: active,
-      savedAt: Date.now()
+      savedAt: Date.now(),
+      ...(baseWidth != null ? { baseWidth } : {})
     }
     try {
       await window.api.layouts.save(name, layout)
@@ -73,7 +75,7 @@ export default function PresetsBar(): JSX.Element {
     } catch (err) {
       window.api.log.error('layout save failed', { err: String(err), name })
     }
-  }, [draftName, collectLanes, refresh])
+  }, [draftName, collectLanes, baseWidth, refresh])
 
   const onDelete = useCallback(async () => {
     if (!selected) return

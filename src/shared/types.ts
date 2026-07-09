@@ -119,6 +119,13 @@ export interface Layout {
   // back to wrapping `windows` in a single lane when this is absent.
   lanes?: LaneSnapshot[]
   activeLane?: number
+  // The canvas width (in CSS px) this layout's window coordinates were
+  // authored against — the reference at which the arrangement renders at
+  // scale 1. The workspace renders at `currentCanvasWidth / baseWidth` so
+  // the layout scales uniformly with the window instead of overlapping when
+  // opened narrower. Absent on legacy layouts saved before scaling existed;
+  // those get calibrated to the current width on first load.
+  baseWidth?: number
 }
 
 // IPC surface exposed to the renderer via contextBridge.

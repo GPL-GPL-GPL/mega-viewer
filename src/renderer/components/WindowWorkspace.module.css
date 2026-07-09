@@ -70,21 +70,36 @@
 }
 
 /* Presentation mode: pure black stage, no border/radius, no ambient gradient.
-   Fullscreen + native scroll lets the user flip through their mix at its
-   authored pixel size — the canvas isn't scaled to fit, so a small window
-   stays small and the arrangement is revealed by scrolling. */
+   Fullscreen + native vertical scroll lets the user flip through their mix.
+   The arrangement is uniformly scaled to the fullscreen width (same transform
+   as the normal canvas), preserving proportions and relative layout. */
 .canvasPresent {
   background: #000;
   border: none;
   border-radius: 0;
 }
 
-/* Inner content layer: relative so child Rnds position against its origin,
-   with an inline-set height that grows with the windows. Width fills the
-   canvas so horizontal snap lines (left/right edges) still make sense. */
-.content {
+/* Scaled scroll reservation. The .content layer inside is CSS-transformed by
+   `scale`, and transforms don't affect layout/scroll size — so this parent
+   carries the *physical* height (contentHeight * scale) that the scroll
+   container measures. Width fills the canvas (base * scale == canvasWidth). */
+.sizer {
   position: relative;
   width: 100%;
+  /* The .content child keeps its untransformed (virtual) layout box, which is
+     taller/wider than this scaled box when scale < 1. Transforms don't shrink
+     layout size, so without clipping that overflow would leak into the scroll
+     container as dead space. The visible (scaled) content fits this box
+     exactly, so clipping removes only the invisible overflow. */
+  overflow: hidden;
+}
+
+/* Inner content layer: the authoring/base coordinate space. Its width, height,
+   and `transform: scale()` are set inline. position:relative so child Rnds
+   position against its origin; transform-origin is pinned top-left inline so
+   scaling grows down-and-right from the canvas corner. */
+.content {
+  position: relative;
 }
 
 /* Floating exit pill visible only in presentation mode. Unobtrusive but

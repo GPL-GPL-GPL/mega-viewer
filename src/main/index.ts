@@ -1,4 +1,5 @@
 import { app, BrowserWindow, shell } from 'electron'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { getLogger, logError } from './logger'
 import { registerIpc } from './ipc'
@@ -8,10 +9,69 @@ import { getAuthManager } from './auth-manager'
 
 const log = () => getLogger()
 
+// Persisted OS-window geometry. Reopening at the size the user left (rather
+// than a fixed 1400x900) keeps the canvas scale near 1 across launches, which
+// is the everyday case the workspace's scale-to-fit is protecting against.
+interface WindowState {
+  width: number
+  height: number
+  x?: number
+  y?: number
+  maximized?: boolean
+}
+
+const DEFAULT_WINDOW: WindowState = { width: 1400, height: 900 }
+
+function windowStatePath(): string {
+  return join(app.getPath('userData'), 'window-state.json')
+}
+
+function loadWindowState(): WindowState {
+  try {
+    const path = windowStatePath()
+    if (!existsSync(path)) return DEFAULT_WINDOW
+    const parsed = JSON.parse(readFileSync(path, 'utf-8')) as Partial<WindowState>
+    // Guard against corrupt/absurd values; fall back per-field.
+    const width = typeof parsed.width === 'number' && parsed.width >= 960 ? parsed.width : 1400
+    const height = typeof parsed.height === 'number' && parsed.height >= 600 ? parsed.height : 900
+    return {
+      width,
+      height,
+      x: typeof parsed.x === 'number' ? parsed.x : undefined,
+      y: typeof parsed.y === 'number' ? parsed.y : undefined,
+      maximized: !!parsed.maximized
+    }
+  } catch (err) {
+    logError('window-state: load failed', err)
+    return DEFAULT_WINDOW
+  }
+}
+
+function saveWindowState(win: BrowserWindow): void {
+  try {
+    // getNormalBounds() reports the un-maximized rect, so un-maximizing after
+    // a restore lands on a sensible size rather than the full screen.
+    const bounds = win.getNormalBounds()
+    const state: WindowState = {
+      width: bounds.width,
+      height: bounds.height,
+      x: bounds.x,
+      y: bounds.y,
+      maximized: win.isMaximized()
+    }
+    writeFileSync(windowStatePath(), JSON.stringify(state, null, 2))
+  } catch (err) {
+    logError('window-state: save failed', err)
+  }
+}
+
 function createWindow(): BrowserWindow {
+  const state = loadWindowState()
   const win = new BrowserWindow({
-    width: 1400,
-    height: 900,
+    width: state.width,
+    height: state.height,
+    x: state.x,
+    y: state.y,
     minWidth: 960,
     minHeight: 600,
     show: false,
@@ -25,7 +85,23 @@ function createWindow(): BrowserWindow {
     }
   })
 
+  if (state.maximized) win.maximize()
+
   win.on('ready-to-show', () => win.show())
+  // Persist geometry on the events that change it. resize/move fire rapidly
+  // during a drag, so debounce those; close covers the clean-quit path and
+  // writes immediately (and clears any pending debounce).
+  let saveTimer: NodeJS.Timeout | null = null
+  const saveDebounced = (): void => {
+    if (saveTimer) clearTimeout(saveTimer)
+    saveTimer = setTimeout(() => saveWindowState(win), 400)
+  }
+  win.on('resize', saveDebounced)
+  win.on('move', saveDebounced)
+  win.on('close', () => {
+    if (saveTimer) clearTimeout(saveTimer)
+    saveWindowState(win)
+  })
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url)

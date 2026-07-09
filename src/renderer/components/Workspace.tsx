@@ -11,6 +11,7 @@ export default function Workspace(): JSX.Element {
   const windows = useAppStore((s) => s.windows)
   const lanes = useAppStore((s) => s.lanes)
   const activeLane = useAppStore((s) => s.activeLane)
+  const baseWidth = useAppStore((s) => s.baseWidth)
   const presentation = useAppStore((s) => s.presentation)
   const setAuth = useAppStore((s) => s.setAuth)
   const collectLanes = useAppStore((s) => s.collectLanes)
@@ -47,14 +48,15 @@ export default function Workspace(): JSX.Element {
         windows: allLanes[active]?.windows ?? [],
         lanes: allLanes,
         activeLane: active,
-        savedAt: Date.now()
+        savedAt: Date.now(),
+        ...(baseWidth != null ? { baseWidth } : {})
       }
       window.api.layouts.saveLastSession(payload).catch((err) => {
         window.api.log.error('saveLastSession failed', { err: String(err) })
       })
     }, 500)
     return () => clearTimeout(timer)
-  }, [windows, lanes, activeLane, collectLanes])
+  }, [windows, lanes, activeLane, baseWidth, collectLanes])
 
   const onLogout = useCallback(async () => {
     await window.api.auth.logout()

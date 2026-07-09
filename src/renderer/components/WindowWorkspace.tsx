@@ -22,10 +22,11 @@ import styles from './WindowWorkspace.module.css'
 // height recomputes and the buffer moves further down.
 //
 // Presentation / fullscreen: the canvas goes fullscreen and keeps scrolling
-// natively. No transform, no scale-to-fit — the authored arrangement plays
-// at its original pixel dimensions, and the user scrolls through their mix
-// vertically. All media stays playing regardless of whether it's currently
-// on-screen.
+// natively. It shares the same scale transform as the normal canvas, so the
+// authored arrangement fills the fullscreen width (scaled up from the base
+// width) with its proportions and relative layout intact, and the user
+// scrolls through their mix vertically. All media stays playing regardless of
+// whether it's currently on-screen.
 
 const MIN_SIZE = { width: 240, height: 180 }
 const DRAG_HANDLE_CLASS = 'window-drag-handle'
@@ -225,6 +226,8 @@ export default function WindowWorkspace(): JSX.Element {
   const prevLane = useAppStore((s) => s.prevLane)
   const addLane = useAppStore((s) => s.addLane)
   const removeLane = useAppStore((s) => s.removeLane)
+  const baseWidthStore = useAppStore((s) => s.baseWidth)
+  const calibrateBaseWidth = useAppStore((s) => s.calibrateBaseWidth)
 
   const canvasRef = useRef<HTMLDivElement>(null)
   const scalerRef = useRef<HTMLDivElement>(null)
@@ -232,14 +235,34 @@ export default function WindowWorkspace(): JSX.Element {
   const [viewportHeight, setViewportHeight] = useState(0)
   const [canvasWidth, setCanvasWidth] = useState(0)
   const [anyPlaying, setAnyPlaying] = useState(false)
-  // Last observed canvas width. Stored in a ref so the ResizeObserver
-  // callback can read it without triggering re-renders or stale closure issues.
-  const canvasWidthRef = useRef(0)
   // Mirror windows into a ref for the same reason — we read inside the
   // ResizeObserver but don't want it in the dependency array (which would
   // re-register the observer on every window state change).
   const windowsRef = useRef(windows)
   windowsRef.current = windows
+
+  // Layout space vs viewport space. Window coordinates are authored in a
+  // fixed "base" width (the canvas width the arrangement was first built at,
+  // persisted with the session). The content layer is then CSS-scaled by
+  // `scale = canvasWidth / base` so the whole arrangement grows and shrinks
+  // uniformly with the window — anchors and relative positions preserved,
+  // nothing overlapping — WITHOUT ever mutating the stored coordinates. At
+  // the base width scale is 1 (renders exactly as authored); wider scales up,
+  // narrower scales down. Before calibration (fresh/legacy session) base
+  // falls back to the current width, i.e. scale 1.
+  const base =
+    baseWidthStore && baseWidthStore > 0
+      ? baseWidthStore
+      : canvasWidth > 0
+        ? canvasWidth
+        : 1200
+  const scale = canvasWidth > 0 ? canvasWidth / base : 1
+  // Refs so drop/resize callbacks read the latest values without being in
+  // their dependency arrays.
+  const baseRef = useRef(base)
+  baseRef.current = base
+  const scaleRef = useRef(scale)
+  scaleRef.current = scale
 
   // Reconcile anyPlaying by polling the DOM. Video elements don't bubble
   // 'play'/'pause' by default so a capture-phase listener would need to
@@ -286,50 +309,39 @@ export default function WindowWorkspace(): JSX.Element {
     setAnyPlaying(!shouldPause && videos.length > 0)
   }, [])
 
-  // Track the canvas viewport size. We deliberately DO NOT rescale windows
-  // when the width changes: the previous version multiplied every window's
-  // x/y/width/height by newWidth/prevWidth on any resize, including the
-  // window-open/maximize settling that fires during launch — which
-  // permanently inflated the saved coordinates and left windows parked far
-  // off the right/bottom on the next relaunch. Horizontal fit is handled
-  // instead by the clamp-into-view effect below, which never grows coords.
+  // Track the canvas viewport size and drive the render-time scale. We never
+  // rescale the stored windows on resize — an earlier version multiplied
+  // every window's x/y/width/height by newWidth/prevWidth, and a later one
+  // clamped off-canvas windows back inward; both wrote viewport-derived
+  // values back into the persisted coordinates, so the multi-step tiny→full
+  // settling at launch permanently collapsed authored layouts (media piled up
+  // overlapping on the left). Instead the coordinates are immutable and the
+  // whole content layer is CSS-scaled by `scale` (see above). The first
+  // observed width also calibrates the session's base width when it has none
+  // (fresh or legacy session), pinning "scale 1" to the launch size.
   useEffect(() => {
     const el = canvasRef.current
     if (!el) return
     const update = (): void => {
       setViewportHeight(el.clientHeight)
-      canvasWidthRef.current = el.clientWidth
       setCanvasWidth(el.clientWidth)
+      calibrateBaseWidth(el.clientWidth)
     }
     update()
     const ro = new ResizeObserver(update)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [])
+  }, [calibrateBaseWidth])
 
-  // Keep every window reachable horizontally. If a window's left edge sits
-  // beyond the right of the canvas (from a session saved at a wider width,
-  // or a shrunk app window), pull it back so its right edge meets the canvas
-  // edge — or to x=0 if it's wider than the canvas. Vertical placement is
-  // left alone: the canvas scrolls infinitely downward, so "below the fold"
-  // is always reachable. Normal drags can't produce an out-of-bounds x
-  // (react-rnd's bounds="parent" already clamps to the canvas width), so
-  // this only ever corrects restored/stale coordinates and never fights the
-  // user mid-interaction.
-  useEffect(() => {
-    if (canvasWidth <= 0) return
-    for (const w of windows) {
-      const maxX = Math.max(0, canvasWidth - w.width)
-      if (w.x > maxX + 0.5) updateWindow(w.id, { x: Math.round(maxX) })
-    }
-  }, [windows, canvasWidth, updateWindow])
-
-  // Content height = furthest window bottom + buffer, floored to viewport
-  // height so there's always at least one screen of empty canvas.
+  // Content height in *virtual* (base-space) units: furthest window bottom +
+  // buffer, floored so there's always at least one screen of empty canvas
+  // once scaled back to physical pixels (viewportHeight / scale). The scaled
+  // scroll area below is this value multiplied by `scale`.
   const contentHeight = useMemo(() => {
     const furthest = windows.reduce((m, w) => Math.max(m, w.y + w.height), 0)
-    return Math.max(viewportHeight, furthest + BOTTOM_BUFFER)
-  }, [windows, viewportHeight])
+    const minVirtual = scale > 0 ? viewportHeight / scale : viewportHeight
+    return Math.max(minVirtual, furthest + BOTTOM_BUFFER)
+  }, [windows, viewportHeight, scale])
 
   // ESC out of browser fullscreen should also exit our presentation mode so
   // the sidebar/topbar come back.
@@ -434,7 +446,7 @@ export default function WindowWorkspace(): JSX.Element {
         const dims =
           payload.mediaKind === 'image' ? await probeImageSize(url) : await probeVideoSize(url)
         if (!dims || !dims.w || !dims.h) return
-        const size = sizeFromMedia(dims.w, dims.h, canvasWidthRef.current)
+        const size = sizeFromMedia(dims.w, dims.h, baseRef.current)
         updateWindow(id, {
           width: size.width,
           height: size.height,
@@ -472,7 +484,7 @@ export default function WindowWorkspace(): JSX.Element {
       }
       // Fresh lane for the random set.
       addLane()
-      const cw = canvasWidthRef.current || 1200
+      const cw = baseRef.current || 1200
       const cardW = 320
       const cardH = 240
       const gap = 24
@@ -504,17 +516,20 @@ export default function WindowWorkspace(): JSX.Element {
     const canvas = canvasRef.current
     const rect = canvas?.getBoundingClientRect()
     const scrollTop = canvas?.scrollTop ?? 0
-    // Offset by roughly half the default window so the drop point lands on
-    // the window's center rather than its top-left — matches the "grab"
-    // ghost the browser shows during drag.
-    const x = rect ? e.clientX - rect.left - 280 : undefined
-    const y = rect ? e.clientY - rect.top + scrollTop - 40 : undefined
+    // The content layer is CSS-scaled by `scale`, so viewport pixels must be
+    // divided by scale to land in the window coordinate (base) space. Offset
+    // by roughly half the default window so the drop point lands on the
+    // window's center rather than its top-left — matches the "grab" ghost the
+    // browser shows during drag.
+    const s = scaleRef.current || 1
+    const x = rect ? (e.clientX - rect.left) / s - 280 : undefined
+    const y = rect ? (e.clientY - rect.top + scrollTop) / s - 40 : undefined
     try {
       const payload = JSON.parse(raw) as PaneAssignment
       const id = addWindow(payload, x != null && y != null ? { x, y } : undefined)
       if (rect) {
-        const anchorX = e.clientX - rect.left
-        const anchorY = e.clientY - rect.top + scrollTop
+        const anchorX = (e.clientX - rect.left) / s
+        const anchorY = (e.clientY - rect.top + scrollTop) / s
         void fitWindowToMedia(id, payload, anchorX, anchorY)
       }
     } catch (err) {
@@ -636,10 +651,16 @@ export default function WindowWorkspace(): JSX.Element {
           </button>
         )}
 
+        <div className={styles.sizer} style={{ height: contentHeight * scale }}>
         <div
           ref={scalerRef}
           className={styles.content}
-          style={{ height: contentHeight }}
+          style={{
+            width: base,
+            height: contentHeight,
+            transform: `scale(${scale})`,
+            transformOrigin: 'top left'
+          }}
         >
           {windows.length === 0 && !presentation && (
             <div className={styles.empty} style={{ height: viewportHeight || '100%' }}>
@@ -660,6 +681,7 @@ export default function WindowWorkspace(): JSX.Element {
                 key={w.id}
                 size={{ width: w.width, height: w.height }}
                 position={pos}
+                scale={scale}
                 minWidth={MIN_SIZE.width}
                 minHeight={MIN_SIZE.height}
                 bounds="parent"
@@ -771,6 +793,7 @@ export default function WindowWorkspace(): JSX.Element {
               </Rnd>
             )
           })}
+        </div>
         </div>
       </div>
     </div>

@@ -22,7 +22,7 @@ export default function App(): JSX.Element {
           try {
             const last = await window.api.layouts.loadLastSession()
             if (last?.lanes && last.lanes.length > 0) {
-              restoreSession(last.lanes, last.activeLane)
+              restoreSession(last.lanes, last.activeLane, last.baseWidth)
             } else if (last) {
               // Legacy single-lane session: wrap its windows in one lane.
               replaceAll(last.windows ?? [])
