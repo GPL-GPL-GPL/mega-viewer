@@ -2,8 +2,12 @@ import { createServer, type Server, type IncomingMessage, type ServerResponse } 
 import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto'
 import { pipeline } from 'node:stream'
 import { URL } from 'node:url'
+import { mkdirSync, existsSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { app } from 'electron'
 import { getLogger, logError } from './logger'
-import { getMegaClient } from './mega-client'
+import { getMegaClient, type AttrType } from './mega-client'
 
 // StreamProxy runs a tiny HTTP server on 127.0.0.1:<ephemeral> that the
 // renderer's <video>/<audio>/<img> elements consume. Every URL is:
@@ -91,14 +95,28 @@ export class StreamProxy {
   // Mints or reuses a URL for the given Mega node.
   issueUrl(megaNodeId: string): string {
     if (!this.server) throw new Error('stream-proxy not running')
+    const opaqueId = this.opaqueIdFor(megaNodeId)
+    const token = this.signToken(opaqueId)
+    return `http://127.0.0.1:${this.port}/stream/${opaqueId}?token=${token}`
+  }
+
+  // URL for a server-side thumbnail (type 0) or preview (type 1) JPEG.
+  // Same opaque-id + HMAC scheme as media streams.
+  issueAttrUrl(megaNodeId: string, type: AttrType): string {
+    if (!this.server) throw new Error('stream-proxy not running')
+    const opaqueId = this.opaqueIdFor(megaNodeId)
+    const token = this.signToken(opaqueId)
+    return `http://127.0.0.1:${this.port}/attr/${opaqueId}/${type}?token=${token}`
+  }
+
+  private opaqueIdFor(megaNodeId: string): string {
     let opaqueId = this.reverse.get(megaNodeId)
     if (!opaqueId) {
       opaqueId = randomBytes(16).toString('hex')
       this.table.set(opaqueId, { megaNodeId, issuedAt: Date.now() })
       this.reverse.set(megaNodeId, opaqueId)
     }
-    const token = this.signToken(opaqueId)
-    return `http://127.0.0.1:${this.port}/stream/${opaqueId}?token=${token}`
+    return opaqueId
   }
 
   private signToken(opaqueId: string): string {
@@ -118,12 +136,13 @@ export class StreamProxy {
   private handle(req: IncomingMessage, res: ServerResponse): void {
     try {
       const url = new URL(req.url ?? '/', `http://127.0.0.1:${this.port}`)
-      const match = url.pathname.match(/^\/stream\/([a-f0-9]{32})$/)
-      if (!match) {
+      const streamMatch = url.pathname.match(/^\/stream\/([a-f0-9]{32})$/)
+      const attrMatch = url.pathname.match(/^\/attr\/([a-f0-9]{32})\/([01])$/)
+      const opaqueId = streamMatch?.[1] ?? attrMatch?.[1]
+      if (!opaqueId) {
         res.writeHead(404).end('not found')
         return
       }
-      const opaqueId = match[1]
       const token = url.searchParams.get('token') ?? ''
       if (!this.verifyToken(opaqueId, token)) {
         res.writeHead(403).end('forbidden')
@@ -132,6 +151,11 @@ export class StreamProxy {
       const entry = this.table.get(opaqueId)
       if (!entry) {
         res.writeHead(404).end('unknown stream')
+        return
+      }
+
+      if (attrMatch) {
+        void this.handleAttr(res, entry.megaNodeId, Number(attrMatch[2]) as AttrType)
         return
       }
 
@@ -178,7 +202,11 @@ export class StreamProxy {
         'Accept-Ranges': 'bytes',
         'Content-Type': 'application/octet-stream',
         'Content-Length': String(end - start + 1),
-        'Cache-Control': 'no-store'
+        // Mega nodes are immutable (edits create new nodes), so the browser
+        // may cache freely. This is what makes re-hovers and the sidebar's
+        // neighbor prefetch instant — `no-store` here silently forced a full
+        // re-download of every file on every view.
+        'Cache-Control': 'private, max-age=86400'
       }
       if (status === 206) {
         headers['Content-Range'] = `bytes ${start}-${end}/${total}`
@@ -220,6 +248,51 @@ export class StreamProxy {
         }
       }
     }
+  }
+
+  // Serves a thumbnail/preview JPEG, backed by a permanent disk cache in
+  // userData/attr-cache. Attributes are immutable per node, so anything
+  // fetched once never touches the network again.
+  private async handleAttr(res: ServerResponse, megaNodeId: string, type: AttrType): Promise<void> {
+    const headers = {
+      'Content-Type': 'image/jpeg',
+      'Cache-Control': 'private, max-age=31536000, immutable'
+    }
+    try {
+      const cachePath = this.attrCachePath(megaNodeId, type)
+      try {
+        const cached = await readFile(cachePath)
+        res.writeHead(200, headers).end(cached)
+        return
+      } catch {
+        // cache miss — fall through to network
+      }
+      const data = await getMegaClient().downloadAttribute(megaNodeId, type)
+      res.writeHead(200, headers).end(data)
+      writeFile(cachePath, data).catch((err) => {
+        logError('stream-proxy: attr cache write failed', err, { megaNodeId, type })
+      })
+    } catch (err) {
+      logError('stream-proxy: attribute fetch failed', err, { megaNodeId, type })
+      if (!res.writableEnded) {
+        try {
+          res.writeHead(404).end('attribute unavailable')
+        } catch {
+          /* noop */
+        }
+      }
+    }
+  }
+
+  private attrCacheDir: string | null = null
+
+  private attrCachePath(megaNodeId: string, type: AttrType): string {
+    if (!this.attrCacheDir) {
+      this.attrCacheDir = join(app.getPath('userData'), 'attr-cache')
+      if (!existsSync(this.attrCacheDir)) mkdirSync(this.attrCacheDir, { recursive: true })
+    }
+    // Node handles are 8-char base64url ([\w-]) — filesystem-safe as-is.
+    return join(this.attrCacheDir, `${megaNodeId}.${type}.jpg`)
   }
 }
 

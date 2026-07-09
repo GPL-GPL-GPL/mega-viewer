@@ -1,17 +1,18 @@
 import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { FolderEntry } from '@shared/types'
+import type { FolderEntry, MediaUrls } from '@shared/types'
 import styles from './FilePreviewCard.module.css'
 
 // Floating hover preview for file tree rows. Rendered through a body portal
 // so it escapes the sidebar's overflow:hidden and renders above everything.
 //
-// The card loads the media via the existing stream proxy:
-//   - images: <img src={streamUrl}>  — browser decodes in place and caches
-//   - videos: <video preload="metadata" muted> — browser pulls only the moov
-//             atom + first keyframe, so even a 4GB movie shows a poster in
-//             a few hundred KB rather than a full download
-//   - audio:  just metadata, no actual playback
+// Load strategy — cheapest pixels first, upgrading in place:
+//   1. thumb   — Mega's server-side ~120px JPEG, a few KB, shows instantly
+//   2. preview — Mega's server-side ~1000px JPEG, swapped in when decoded
+//   3. stream  — full file, only when the node has no server attributes
+//                (uploads from clients that never generated them). Images
+//                load whole; videos fetch just the moov atom + a keyframe
+//                via preload="metadata".
 //
 // Positioning: anchored to the right edge of the row at `anchor.top`, clamped
 // to the viewport so the card never runs off-screen vertically.
@@ -29,7 +30,7 @@ export interface PreviewAnchor {
 
 interface Props {
   anchor: PreviewAnchor
-  streamUrl: string | null
+  urls: MediaUrls | null
   loading: boolean
   error: string | null
 }
@@ -41,7 +42,37 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
 }
 
-export default function FilePreviewCard({ anchor, streamUrl, loading, error }: Props): JSX.Element {
+// Thumb shown immediately with the preview decoding invisibly on top;
+// opacity flips once the browser has real pixels, so there's never a
+// flash of empty stage between the two.
+function UpgradingImage({ thumb, full, alt }: { thumb: string | null; full: string | null; alt: string }): JSX.Element {
+  const [fullReady, setFullReady] = useState(false)
+
+  // New file under the cursor — drop the previous file's decoded state.
+  useEffect(() => {
+    setFullReady(false)
+  }, [full])
+
+  if (!thumb && !full) return <div className={styles.message}>no preview</div>
+  return (
+    <div className={styles.upgradeStack}>
+      {thumb && (
+        <img className={styles.media} src={thumb} alt={alt} draggable={false} />
+      )}
+      {full && (
+        <img
+          className={`${styles.media} ${styles.upgradeTop} ${fullReady ? styles.upgradeVisible : ''}`}
+          src={full}
+          alt={alt}
+          draggable={false}
+          onLoad={() => setFullReady(true)}
+        />
+      )}
+    </div>
+  )
+}
+
+export default function FilePreviewCard({ anchor, urls, loading, error }: Props): JSX.Element {
   const [position, setPosition] = useState<{ left: number; top: number }>(() => ({
     left: anchor.rowRight + ANCHOR_GAP,
     top: anchor.rowTop
@@ -68,18 +99,25 @@ export default function FilePreviewCard({ anchor, streamUrl, loading, error }: P
 
   const body = ((): JSX.Element => {
     if (error) return <div className={styles.message}>preview unavailable: {error}</div>
-    if (!streamUrl || loading) return <div className={styles.message}>loading preview...</div>
+    if (!urls || loading) return <div className={styles.message}>loading preview...</div>
+    const hasAttrs = Boolean(urls.thumb || urls.preview)
     if (entry.mediaKind === 'image') {
+      // With server attributes: thumb now, preview when decoded. Without:
+      // the full stream is the only pixel source there is.
       return (
-        <img
-          className={styles.media}
-          src={streamUrl}
+        <UpgradingImage
+          thumb={urls.thumb}
+          full={urls.preview ?? (urls.thumb ? null : urls.stream)}
           alt={entry.name}
-          draggable={false}
         />
       )
     }
     if (entry.mediaKind === 'video') {
+      // Server attributes make video hovers pure image work — no decoder,
+      // no byte-range probing, just one or two small JPEGs.
+      if (hasAttrs) {
+        return <UpgradingImage thumb={urls.thumb} full={urls.preview} alt={entry.name} />
+      }
       // Seek to 0.1s on loadedmetadata: preload=metadata alone fetches the
       // moov atom but never paints a frame, so the <video> shows as a black
       // rectangle. Seeking forces the browser to decode the keyframe at that
@@ -88,7 +126,7 @@ export default function FilePreviewCard({ anchor, streamUrl, loading, error }: P
       return (
         <video
           className={styles.media}
-          src={streamUrl}
+          src={urls.stream}
           muted
           preload="metadata"
           playsInline

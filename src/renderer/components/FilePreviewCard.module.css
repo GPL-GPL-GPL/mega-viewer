@@ -42,6 +42,25 @@
   background: #000;
 }
 
+/* Thumb-then-preview upgrade: both images occupy the same box; the
+   full-resolution layer fades in over the thumbnail once decoded. */
+.upgradeStack {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.upgradeTop {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  transition: opacity 100ms ease;
+}
+
+.upgradeVisible {
+  opacity: 1;
+}
+
 .message {
   color: var(--color-text-dim);
   font-size: 11px;

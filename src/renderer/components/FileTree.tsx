@@ -12,6 +12,7 @@ import type {
   FileTag,
   FolderEntry,
   MediaKindFilter,
+  MediaUrls,
   PaneAssignment,
   SearchEntry,
   SearchMode,
@@ -34,11 +35,11 @@ import styles from './FileTree.module.css'
 // Hidden <img>/<video preload="metadata"> elements decode the bytes
 // off-screen so the visible hover card renders from warm cache.
 
-// Module-level URL cache — stream URLs are keyed by nodeId, derived from
-// an HMAC over a per-launch secret, so they're stable for the lifetime of
-// the main process. Populated by the neighbor prefetcher and read
-// synchronously from onHoverStart for the instant path.
-const urlCache = new Map<string, string>()
+// Module-level URL cache — media URLs (stream + thumb + preview) keyed by
+// nodeId, derived from an HMAC over a per-launch secret, so they're stable
+// for the lifetime of the main process. Populated by the neighbor
+// prefetcher and read synchronously from onHoverStart for the instant path.
+const urlCache = new Map<string, MediaUrls>()
 
 // How many rows above AND below the hovered row to prefetch. Set to 5 so
 // a cold hover warms 10 neighbors — small enough to stay under the 6-per-
@@ -187,8 +188,12 @@ function subscribeDurationCache(cb: () => void): () => void {
 // Failures stay in memory only — re-trying next session may succeed.
 async function probeVideoDuration(nodeId: string): Promise<void> {
   try {
-    const url = urlCache.get(nodeId) ?? (await window.api.mega.getStreamUrl(nodeId))
-    urlCache.set(nodeId, url)
+    let urls = urlCache.get(nodeId)
+    if (!urls) {
+      urls = await window.api.mega.getMediaUrls(nodeId)
+      urlCache.set(nodeId, urls)
+    }
+    const url = urls.stream
     const duration = await new Promise<number | null>((resolve) => {
       const v = document.createElement('video')
       v.preload = 'metadata'
@@ -266,19 +271,24 @@ function durationFor(e: FolderEntry): number | null {
 }
 
 // Top-level restrictions applied to every file list this component renders —
-// root tree, each FolderNode's children, and flat search results. Folders
-// always pass through both filters so the user can still navigate structure;
-// files must satisfy BOTH filters (intersection, not union).
+// root tree, each FolderNode's children, and flat search results. Files must
+// satisfy BOTH filters (intersection, not union). Folders stay visible only
+// when something below them could match: their descendant media kinds
+// (containsKinds, from main) and descendant tags (folderTagSummary, from the
+// store) are checked against the active filters, so "Tagged" with zero tags
+// shows an empty list instead of every folder in the drive.
 interface FilterCtx {
   mediaFilter: MediaKindFilter
   tagFilter: TagFilter
   tags: TagMap
+  folderTagSummary: Record<string, FileTag[]>
 }
 
 const FilterContext = createContext<FilterCtx>({
   mediaFilter: 'all',
   tagFilter: 'all',
-  tags: {}
+  tags: {},
+  folderTagSummary: {}
 })
 
 function matchesTagFilter(nodeId: string, tagFilter: TagFilter, tags: TagMap): boolean {
@@ -288,11 +298,25 @@ function matchesTagFilter(nodeId: string, tagFilter: TagFilter, tags: TagMap): b
   return t === tagFilter
 }
 
+function folderMatchesFilters(e: FolderEntry, ctx: FilterCtx): boolean {
+  const { mediaFilter, tagFilter, folderTagSummary } = ctx
+  if (mediaFilter !== 'all') {
+    // Older cached entries may lack containsKinds; keep those visible
+    // rather than wrongly hiding a folder we know nothing about.
+    if (e.containsKinds && !e.containsKinds.includes(mediaFilter)) return false
+  }
+  if (tagFilter !== 'all') {
+    const below = folderTagSummary[e.nodeId] ?? []
+    if (tagFilter === 'any' ? below.length === 0 : !below.includes(tagFilter)) return false
+  }
+  return true
+}
+
 function applyFilters<T extends FolderEntry>(entries: T[], ctx: FilterCtx): T[] {
   const { mediaFilter, tagFilter, tags } = ctx
   if (mediaFilter === 'all' && tagFilter === 'all') return entries
   return entries.filter((e) => {
-    if (e.kind === 'folder') return true
+    if (e.kind === 'folder') return folderMatchesFilters(e, ctx)
     if (mediaFilter !== 'all' && e.mediaKind !== mediaFilter) return false
     if (!matchesTagFilter(e.nodeId, tagFilter, tags)) return false
     return true
@@ -696,7 +720,7 @@ const ExpandedFolderContext = createContext<ExpandedFolderRegistry | null>(null)
 
 interface HoverState {
   anchor: PreviewAnchor
-  streamUrl: string | null
+  urls: MediaUrls | null
   loading: boolean
   error: string | null
 }
@@ -719,6 +743,9 @@ export default function FileTree(): JSX.Element {
   // Live view of the tag map from the global store so the filter re-applies
   // the moment the user tags or untags a file.
   const tags = useAppStore((s) => s.tags)
+  // Which folders contain tagged descendants — drives folder visibility
+  // under an active tag filter.
+  const folderTagSummary = useAppStore((s) => s.folderTagSummary)
 
   // Bridge module-level probe completions into React state.
   useEffect(() => {
@@ -767,7 +794,12 @@ export default function FileTree(): JSX.Element {
   // Snapshots of sort + filter used by the flat-order walk. Reading them
   // from refs means the walk doesn't need to be a React hook itself.
   const sortModeRef = useRef<SortMode>('name')
-  const filterCtxRef = useRef<FilterCtx>({ mediaFilter: 'all', tagFilter: 'all', tags: {} })
+  const filterCtxRef = useRef<FilterCtx>({
+    mediaFilter: 'all',
+    tagFilter: 'all',
+    tags: {},
+    folderTagSummary: {}
+  })
   const rootEntriesRef = useRef<FolderEntry[]>([])
   const resultsRef = useRef<SearchEntry[]>([])
   const searchActiveRef = useRef(false)
@@ -879,12 +911,18 @@ export default function FileTree(): JSX.Element {
         const entry = visible[i]
         if (prefetchedSet.has(entry.nodeId)) continue
         prefetchedSet.add(entry.nodeId)
-        const kind: 'image' | 'video' = entry.mediaKind === 'video' ? 'video' : 'image'
-        const apply = (url: string): void => {
-          urlCache.set(entry.nodeId, url)
+        const apply = (urls: MediaUrls): void => {
+          urlCache.set(entry.nodeId, urls)
+          // Warm the cheapest bytes the hover card will actually use: the
+          // thumbnail (and preview) when the node has server attributes —
+          // a few KB each — falling back to the old full-stream warmup only
+          // when it doesn't.
+          const warmUrl = urls.thumb ?? urls.preview ?? urls.stream
+          const kind: 'image' | 'video' =
+            entry.mediaKind === 'video' && warmUrl === urls.stream ? 'video' : 'image'
           setPrefetchItems((prev) => {
             if (prev.some((p) => p.nodeId === entry.nodeId)) return prev
-            const next = [{ nodeId: entry.nodeId, url, kind }, ...prev]
+            const next = [{ nodeId: entry.nodeId, url: warmUrl, kind }, ...prev]
             return next.length > MAX_HIDDEN_PREFETCH ? next.slice(0, MAX_HIDDEN_PREFETCH) : next
           })
         }
@@ -894,7 +932,7 @@ export default function FileTree(): JSX.Element {
           continue
         }
         window.api.mega
-          .getStreamUrl(entry.nodeId)
+          .getMediaUrls(entry.nodeId)
           .then(apply)
           .catch(() => {
             // Failure is non-fatal; drop it from the "already tried" set so
@@ -921,25 +959,25 @@ export default function FileTree(): JSX.Element {
       // — this is what keeps the NEXT hover instant.
       prefetchNeighbors(entry.nodeId)
 
-      // Instant path: URL already cached from a previous hover or prefetch.
+      // Instant path: URLs already cached from a previous hover or prefetch.
       const cached = urlCache.get(entry.nodeId)
       if (cached) {
-        setHover({ anchor, streamUrl: cached, loading: false, error: null })
+        setHover({ anchor, urls: cached, loading: false, error: null })
         return
       }
 
       pendingTimerRef.current = window.setTimeout(async () => {
         pendingTimerRef.current = null
-        setHover({ anchor, streamUrl: null, loading: true, error: null })
+        setHover({ anchor, urls: null, loading: true, error: null })
         try {
-          const url = await window.api.mega.getStreamUrl(entry.nodeId)
+          const urls = await window.api.mega.getMediaUrls(entry.nodeId)
           // Stale: user moved off this row before the URL came back.
           if (activeNodeIdRef.current !== entry.nodeId) return
-          urlCache.set(entry.nodeId, url)
-          setHover({ anchor, streamUrl: url, loading: false, error: null })
+          urlCache.set(entry.nodeId, urls)
+          setHover({ anchor, urls, loading: false, error: null })
         } catch (err) {
           if (activeNodeIdRef.current !== entry.nodeId) return
-          setHover({ anchor, streamUrl: null, loading: false, error: String(err) })
+          setHover({ anchor, urls: null, loading: false, error: String(err) })
         }
       }, HOVER_DELAY_MS)
     },
@@ -961,8 +999,8 @@ export default function FileTree(): JSX.Element {
   )
 
   const filterCtx = useMemo<FilterCtx>(
-    () => ({ mediaFilter, tagFilter, tags }),
-    [mediaFilter, tagFilter, tags]
+    () => ({ mediaFilter, tagFilter, tags, folderTagSummary }),
+    [mediaFilter, tagFilter, tags, folderTagSummary]
   )
 
   const sortedRoot = useMemo(
@@ -989,7 +1027,21 @@ export default function FileTree(): JSX.Element {
   const content = useMemo(() => {
     if (loading) return <div className={styles.status}>loading your drive...</div>
     if (error) return <div className={`${styles.status} ${styles.errorText}`}>{error}</div>
-    if (sortedRoot.length === 0) return <div className={styles.status}>your drive is empty</div>
+    if (sortedRoot.length === 0) {
+      // Distinguish "drive is empty" from "filters hid everything" — and
+      // for tag filters with zero tags saved, say how to create one.
+      if (root.length > 0) {
+        if (tagFilter !== 'all' && Object.keys(tags).length === 0) {
+          return (
+            <div className={styles.status}>
+              nothing tagged yet — click the · button on a file to tag it
+            </div>
+          )
+        }
+        return <div className={styles.status}>no files match the current filters</div>
+      }
+      return <div className={styles.status}>your drive is empty</div>
+    }
     return sortedRoot.map((entry) =>
       entry.kind === 'folder' ? (
         <FolderNode key={entry.nodeId} entry={entry} depth={0} />
@@ -999,7 +1051,7 @@ export default function FileTree(): JSX.Element {
         </div>
       )
     )
-  }, [loading, error, sortedRoot])
+  }, [loading, error, sortedRoot, root.length, tagFilter, tags])
 
   const searchActive = query.trim().length > 0
   searchActiveRef.current = searchActive
@@ -1051,7 +1103,6 @@ export default function FileTree(): JSX.Element {
       <FilterContext.Provider value={filterCtx}>
       <ExpandedFolderContext.Provider value={folderRegistryRef.current}>
       <div className={styles.container}>
-        <div className={styles.header}>Cloud Drive</div>
         <div className={styles.mediaFilterBar} role="tablist" aria-label="Media kind filter">
           {(
             [
@@ -1173,7 +1224,7 @@ export default function FileTree(): JSX.Element {
       {hover && (
         <FilePreviewCard
           anchor={hover.anchor}
-          streamUrl={hover.streamUrl}
+          urls={hover.urls}
           loading={hover.loading}
           error={hover.error}
         />

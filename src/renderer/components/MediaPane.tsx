@@ -206,16 +206,33 @@ export default function MediaPane({
   // the lower. timeupdate fires ~4×/sec in Chromium, which gives up to a
   // ~250 ms overshoot — acceptable for an A/B looper and cheaper than a
   // rAF poll. Normalize with min/max so the user can tap B before A.
+  //
+  // Resume after the loop-back seek: with an A/B loop active the native
+  // `loop` attribute is off, so a B point at/near the end of the clip lets
+  // the element reach 'ended' and pause — a bare currentTime seek would
+  // leave it sitting paused at A forever. 'ended' is handled explicitly for
+  // the same reason: it can fire without a final timeupdate crossing hi.
   useEffect(() => {
     const el = videoRef.current
     if (!el || loopA == null || loopB == null) return
     const lo = Math.min(loopA, loopB)
     const hi = Math.max(loopA, loopB)
-    const onTimeUpdate = (): void => {
-      if (el.currentTime >= hi) el.currentTime = lo
+    const loopBack = (resume: boolean): void => {
+      el.currentTime = lo
+      if (resume && el.paused) void el.play().catch(() => {})
     }
+    const onTimeUpdate = (): void => {
+      // Scrubbing past B while deliberately paused snaps back without
+      // force-playing; a playing or just-ended video resumes.
+      if (el.currentTime >= hi) loopBack(!el.paused || el.ended)
+    }
+    const onEnded = (): void => loopBack(true)
     el.addEventListener('timeupdate', onTimeUpdate)
-    return () => el.removeEventListener('timeupdate', onTimeUpdate)
+    el.addEventListener('ended', onEnded)
+    return () => {
+      el.removeEventListener('timeupdate', onTimeUpdate)
+      el.removeEventListener('ended', onEnded)
+    }
   }, [loopA, loopB, url])
 
   const setA = (): void => {

@@ -3,7 +3,7 @@
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  gap: var(--space-2);
+  gap: var(--space-1);
 }
 
 .toolbar {
@@ -11,6 +11,9 @@
   align-items: center;
   gap: var(--space-3);
   flex-shrink: 0;
+  /* The shell no longer pads the center section, so the toolbar carries
+     its own minimal inset. */
+  padding: var(--space-1) var(--space-2) 0;
 }
 
 .btn {
@@ -57,8 +60,11 @@
     radial-gradient(circle at 20% 15%, rgba(91, 140, 255, 0.04), transparent 35%),
     radial-gradient(circle at 85% 85%, rgba(76, 208, 164, 0.03), transparent 40%),
     var(--color-bg-1);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
+  /* Edge-to-edge: the canvas runs flush to the window and sidebar edges,
+     separated only by a hairline above (below the toolbar). */
+  border: none;
+  border-top: 1px solid var(--color-border);
+  border-radius: 0;
   overflow-y: auto;
   overflow-x: hidden;
 }
@@ -135,8 +141,9 @@
 }
 
 /* Each window: full box wrapping the Rnd inner div so react-rnd controls
-   the outer size. */
+   the outer size. position:relative anchors the floating header overlay. */
 .window {
+  position: relative;
   width: 100%;
   height: 100%;
   display: flex;
@@ -156,24 +163,48 @@
   background: #000;
 }
 
-.titleBar {
+/* Filename header as a floating overlay rather than a reserved strip. It
+   sits over the top edge of the media and stays hidden until the pointer
+   enters the window, then fades in — so the label is there when you want it
+   and gone the rest of the time (and entirely absent in presentation, where
+   the header isn't rendered at all). It remains the drag handle; keeping
+   pointer-events on even at opacity 0 means the top strip is always grabbable
+   for a drag without waiting for the fade. */
+.header {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 3;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  height: 30px;
-  padding: 0 8px 0 12px;
-  background: var(--color-bg-2);
-  border-bottom: 1px solid var(--color-border);
+  height: 32px;
+  padding: 0 6px 0 12px;
+  /* Gradient scrim so light text is legible over any media, fading to
+     transparent at the bottom so it "falls into" the image. */
+  background: linear-gradient(
+    to bottom,
+    rgba(10, 12, 16, 0.82) 0%,
+    rgba(10, 12, 16, 0.5) 55%,
+    rgba(10, 12, 16, 0) 100%
+  );
   cursor: move;
   user-select: none;
-  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+.window:hover .header {
+  opacity: 1;
 }
 
 .title {
   font-size: 12px;
   font-weight: 500;
-  color: var(--color-text);
+  color: #f2f4fa;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -214,4 +245,110 @@
   display: flex;
   background: var(--color-bg-0);
   overflow: hidden;
+}
+
+/* ---- Lane switcher (toolbar) ---- */
+
+.lanes {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-left: var(--space-2);
+  border-left: 1px solid var(--color-border);
+}
+
+.laneArrow {
+  background: transparent;
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  transition: all 120ms ease;
+}
+
+.laneArrow:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  color: var(--color-text);
+}
+
+.laneArrow:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.laneDots {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.laneDot {
+  width: 9px;
+  height: 9px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--color-border-strong);
+  background: transparent;
+  cursor: pointer;
+  transition: all 120ms ease;
+}
+
+.laneDot:hover {
+  border-color: var(--color-accent);
+}
+
+.laneDotActive {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  box-shadow: 0 0 6px rgba(91, 140, 255, 0.6);
+}
+
+.laneLabel {
+  color: var(--color-text-dim);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.laneAdd {
+  background: var(--color-bg-2);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 120ms ease;
+}
+
+.laneAdd:hover {
+  border-color: var(--color-accent);
+  color: var(--color-text);
+  background: var(--color-bg-3);
+}
+
+.laneDelete {
+  background: transparent;
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: all 120ms ease;
+}
+
+.laneDelete:hover {
+  border-color: var(--color-danger);
+  color: var(--color-danger);
+  background: var(--color-bg-3);
 }

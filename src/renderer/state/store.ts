@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { FileTag, PaneAssignment, TagMap, WindowDescriptor } from '@shared/types'
+import type { FileTag, LaneSnapshot, PaneAssignment, TagMap, WindowDescriptor } from '@shared/types'
 
 export type AuthPhase = 'unknown' | 'logged-out' | 'logging-in' | 'logged-in'
 
@@ -9,16 +9,29 @@ export interface AppState {
     email: string | null
     error: string | null
   }
+  // The ACTIVE lane's working set. All the window actions below operate on
+  // these three fields directly, so they're oblivious to lanes. The full
+  // set of lanes lives in `lanes`; the active slot there is kept in sync
+  // lazily (on lane switch and on persist) rather than mirrored on every
+  // keystroke.
   windows: WindowDescriptor[]
   // Monotonic counters so each new window gets a fresh id and a sensible z.
   nextId: number
   topZ: number
+  // All canvas lanes. lanes[activeLane] is the stale backing store for the
+  // live windows/nextId/topZ above; the switch/persist helpers reconcile it.
+  lanes: LaneSnapshot[]
+  activeLane: number
   // Presentation mode: hides the topbar, sidebar, and window title bars so
   // only the media (in its bezel-like window frame) is visible. Usually
   // paired with canvas fullscreen.
   presentation: boolean
   // Persisted user tags — hydrated from main process on login.
   tags: TagMap
+  // Folder nodeId -> distinct tags on descendant files, computed by main.
+  // Lets the tree hide folders with nothing relevant under an active tag
+  // filter. Refreshed on hydrate and after every tag change.
+  folderTagSummary: Record<string, FileTag[]>
 
   // actions
   setAuth: (patch: Partial<AppState['auth']>) => void
@@ -29,9 +42,21 @@ export interface AppState {
   clearAssignment: (id: string) => void
   focusWindow: (id: string) => void
   replaceAll: (windows: WindowDescriptor[]) => void
+  // Lane management.
+  switchLane: (index: number) => void
+  nextLane: () => void
+  prevLane: () => void
+  addLane: () => void
+  removeLane: (index: number) => void
+  // Reconcile the active working set into lanes[activeLane] and return the
+  // full lane list — used when persisting the session.
+  collectLanes: () => { lanes: LaneSnapshot[]; activeLane: number }
+  // Restore a persisted multi-lane session (or a single-lane fallback).
+  restoreSession: (lanes: LaneSnapshot[] | undefined, activeLane: number | undefined) => void
   setPresentation: (value: boolean) => void
   hydrateTags: (tags: TagMap) => void
   setTag: (nodeId: string, tag: FileTag | null) => void
+  refreshFolderTagSummary: () => void
 }
 
 // Helper: cascade new windows so they don't all spawn on top of each other.
@@ -50,8 +75,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   windows: [],
   nextId: 1,
   topZ: 1,
+  lanes: [{ windows: [], nextId: 1, topZ: 1 }],
+  activeLane: 0,
   presentation: false,
   tags: {},
+  folderTagSummary: {},
 
   setAuth: (patch) => set((s) => ({ auth: { ...s.auth, ...patch } })),
 
@@ -126,9 +154,108 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ windows, topZ: maxZ, nextId: maxId + 1 })
   },
 
+  switchLane: (index) => {
+    const s = get()
+    if (index === s.activeLane || index < 0 || index >= s.lanes.length) return
+    // Snapshot the live working set back into its lane before swapping in
+    // the target lane's saved data.
+    const lanes = s.lanes.slice()
+    lanes[s.activeLane] = { windows: s.windows, nextId: s.nextId, topZ: s.topZ }
+    const target = lanes[index]
+    set({
+      lanes,
+      activeLane: index,
+      windows: target.windows,
+      nextId: target.nextId,
+      topZ: target.topZ
+    })
+  },
+
+  // Wrap around at both ends so the arrow keys cycle endlessly.
+  nextLane: () => {
+    const { activeLane, lanes } = get()
+    get().switchLane((activeLane + 1) % lanes.length)
+  },
+  prevLane: () => {
+    const { activeLane, lanes } = get()
+    get().switchLane((activeLane - 1 + lanes.length) % lanes.length)
+  },
+
+  addLane: () => {
+    const s = get()
+    const lanes = s.lanes.slice()
+    lanes[s.activeLane] = { windows: s.windows, nextId: s.nextId, topZ: s.topZ }
+    lanes.push({ windows: [], nextId: 1, topZ: 1 })
+    set({
+      lanes,
+      activeLane: lanes.length - 1,
+      windows: [],
+      nextId: 1,
+      topZ: 1
+    })
+  },
+
+  removeLane: (index) => {
+    const s = get()
+    if (index < 0 || index >= s.lanes.length) return
+    // Never leave the workspace with zero lanes — deleting the only lane
+    // just empties it back to a fresh single canvas.
+    if (s.lanes.length <= 1) {
+      set({
+        lanes: [{ windows: [], nextId: 1, topZ: 1 }],
+        activeLane: 0,
+        windows: [],
+        nextId: 1,
+        topZ: 1
+      })
+      return
+    }
+    // Reconcile the live working set so untouched lanes keep their data,
+    // then drop the target and recompute which lane becomes active.
+    const lanes = s.lanes.slice()
+    lanes[s.activeLane] = { windows: s.windows, nextId: s.nextId, topZ: s.topZ }
+    lanes.splice(index, 1)
+    let newActive = s.activeLane
+    if (index < s.activeLane) newActive = s.activeLane - 1
+    else if (index === s.activeLane) newActive = Math.min(s.activeLane, lanes.length - 1)
+    const active = lanes[newActive]
+    set({
+      lanes,
+      activeLane: newActive,
+      windows: active.windows,
+      nextId: active.nextId,
+      topZ: active.topZ
+    })
+  },
+
+  collectLanes: () => {
+    const s = get()
+    const lanes = s.lanes.slice()
+    lanes[s.activeLane] = { windows: s.windows, nextId: s.nextId, topZ: s.topZ }
+    return { lanes, activeLane: s.activeLane }
+  },
+
+  restoreSession: (lanes, activeLane) => {
+    // Fall back to the single lane already in state when there's nothing to
+    // restore (fresh install, or a legacy last-session with no lanes).
+    if (!lanes || lanes.length === 0) return
+    const idx = Math.min(Math.max(0, activeLane ?? 0), lanes.length - 1)
+    const active = lanes[idx]
+    set({
+      lanes,
+      activeLane: idx,
+      windows: active.windows ?? [],
+      nextId: active.nextId ?? 1,
+      topZ: active.topZ ?? 1
+    })
+  },
+
   setPresentation: (value) => set({ presentation: value }),
 
-  hydrateTags: (tags) => set({ tags }),
+  hydrateTags: (tags) => {
+    set({ tags })
+    get().refreshFolderTagSummary()
+  },
 
   // Optimistic: update local state first, fire off the persist IPC in the
   // background. On persist failure we log but don't roll back — losing a
@@ -140,8 +267,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       else next[nodeId] = tag
       return { tags: next }
     })
-    window.api.tags.set(nodeId, tag).catch((err) => {
-      window.api.log.error('tags:set failed', { err: String(err), nodeId, tag })
-    })
+    window.api.tags
+      .set(nodeId, tag)
+      .then(() => get().refreshFolderTagSummary())
+      .catch((err) => {
+        window.api.log.error('tags:set failed', { err: String(err), nodeId, tag })
+      })
+  },
+
+  refreshFolderTagSummary: () => {
+    window.api.tags
+      .folderSummary()
+      .then((summary) => set({ folderTagSummary: summary }))
+      .catch((err) => {
+        window.api.log.error('tags:folderSummary failed', { err: String(err) })
+      })
   }
 }))

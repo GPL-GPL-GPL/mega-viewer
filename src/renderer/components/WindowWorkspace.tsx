@@ -33,14 +33,12 @@ const SNAP_THRESHOLD = 8
 // Empty space below the lowest window. Big enough that dropping "at the
 // bottom" gives you room to arrange before the buffer shifts further down.
 const BOTTOM_BUFFER = 600
-// Title bar height in pixels — must match .titleBar height in the CSS
-// module. The body of the window is window.height - this, so to make
-// media flush (no letterbox) we set window.height = mediaBodyHeight + this.
-const TITLE_BAR_HEIGHT = 30
 // Caps for the auto-fit-on-drop size. Without these a 4K asset would
 // span the whole canvas; with them, native size wins up to the cap.
 const FIT_MAX_BODY_WIDTH = 900
 const FIT_MAX_BODY_HEIGHT = 700
+// How many random media items a single "random" click drops onto a lane.
+const RANDOM_COUNT = 14
 
 // Off-DOM probe to read an image's natural pixel dimensions. Resolves
 // null on any failure so the caller can fall back to the default size
@@ -72,10 +70,11 @@ function probeVideoSize(url: string): Promise<{ w: number; h: number } | null> {
   })
 }
 
-// Pick a window size whose body matches the media's aspect ratio so
-// MediaPane's object-fit:contain has nothing to letterbox. We cap by
-// native size (never upscale beyond pixels) and by canvas/global maxes,
-// then add the title bar height to get the full window height.
+// Pick a window size that matches the media's aspect ratio so MediaPane's
+// object-fit:contain has nothing to letterbox. The filename header is an
+// absolutely-positioned hover overlay (not a reserved strip), so the whole
+// window box IS the media — no title-bar height to add. We cap by native
+// size (never upscale beyond pixels) and by canvas/global maxes.
 function sizeFromMedia(
   mw: number,
   mh: number,
@@ -97,14 +96,13 @@ function sizeFromMedia(
     bodyW = MIN_SIZE.width
     bodyH = bodyW / aspect
   }
-  const minBodyH = MIN_SIZE.height - TITLE_BAR_HEIGHT
-  if (bodyH < minBodyH) {
-    bodyH = minBodyH
+  if (bodyH < MIN_SIZE.height) {
+    bodyH = MIN_SIZE.height
     bodyW = bodyH * aspect
   }
   return {
     width: Math.round(bodyW),
-    height: Math.round(bodyH + TITLE_BAR_HEIGHT)
+    height: Math.round(bodyH)
   }
 }
 
@@ -220,11 +218,19 @@ export default function WindowWorkspace(): JSX.Element {
   const replaceAll = useAppStore((s) => s.replaceAll)
   const presentation = useAppStore((s) => s.presentation)
   const setPresentation = useAppStore((s) => s.setPresentation)
+  const lanes = useAppStore((s) => s.lanes)
+  const activeLane = useAppStore((s) => s.activeLane)
+  const switchLane = useAppStore((s) => s.switchLane)
+  const nextLane = useAppStore((s) => s.nextLane)
+  const prevLane = useAppStore((s) => s.prevLane)
+  const addLane = useAppStore((s) => s.addLane)
+  const removeLane = useAppStore((s) => s.removeLane)
 
   const canvasRef = useRef<HTMLDivElement>(null)
   const scalerRef = useRef<HTMLDivElement>(null)
   const [activeDrag, setActiveDrag] = useState<{ id: string; x: number; y: number } | null>(null)
   const [viewportHeight, setViewportHeight] = useState(0)
+  const [canvasWidth, setCanvasWidth] = useState(0)
   const [anyPlaying, setAnyPlaying] = useState(false)
   // Last observed canvas width. Stored in a ref so the ResizeObserver
   // callback can read it without triggering re-renders or stale closure issues.
@@ -280,31 +286,43 @@ export default function WindowWorkspace(): JSX.Element {
     setAnyPlaying(!shouldPause && videos.length > 0)
   }, [])
 
+  // Track the canvas viewport size. We deliberately DO NOT rescale windows
+  // when the width changes: the previous version multiplied every window's
+  // x/y/width/height by newWidth/prevWidth on any resize, including the
+  // window-open/maximize settling that fires during launch — which
+  // permanently inflated the saved coordinates and left windows parked far
+  // off the right/bottom on the next relaunch. Horizontal fit is handled
+  // instead by the clamp-into-view effect below, which never grows coords.
   useEffect(() => {
     const el = canvasRef.current
     if (!el) return
     const update = (): void => {
       setViewportHeight(el.clientHeight)
-      const newWidth = el.clientWidth
-      const prev = canvasWidthRef.current
-      if (prev > 0 && newWidth !== prev && windowsRef.current.length > 0) {
-        const k = newWidth / prev
-        for (const w of windowsRef.current) {
-          updateWindow(w.id, {
-            x: Math.round(w.x * k),
-            y: Math.round(w.y * k),
-            width: Math.max(MIN_SIZE.width, Math.round(w.width * k)),
-            height: Math.max(MIN_SIZE.height, Math.round(w.height * k))
-          })
-        }
-      }
-      canvasWidthRef.current = newWidth
+      canvasWidthRef.current = el.clientWidth
+      setCanvasWidth(el.clientWidth)
     }
     update()
     const ro = new ResizeObserver(update)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [updateWindow])
+  }, [])
+
+  // Keep every window reachable horizontally. If a window's left edge sits
+  // beyond the right of the canvas (from a session saved at a wider width,
+  // or a shrunk app window), pull it back so its right edge meets the canvas
+  // edge — or to x=0 if it's wider than the canvas. Vertical placement is
+  // left alone: the canvas scrolls infinitely downward, so "below the fold"
+  // is always reachable. Normal drags can't produce an out-of-bounds x
+  // (react-rnd's bounds="parent" already clamps to the canvas width), so
+  // this only ever corrects restored/stale coordinates and never fights the
+  // user mid-interaction.
+  useEffect(() => {
+    if (canvasWidth <= 0) return
+    for (const w of windows) {
+      const maxX = Math.max(0, canvasWidth - w.width)
+      if (w.x > maxX + 0.5) updateWindow(w.id, { x: Math.round(maxX) })
+    }
+  }, [windows, canvasWidth, updateWindow])
 
   // Content height = furthest window bottom + buffer, floored to viewport
   // height so there's always at least one screen of empty canvas.
@@ -324,6 +342,33 @@ export default function WindowWorkspace(): JSX.Element {
     document.addEventListener('fullscreenchange', onFsChange)
     return () => document.removeEventListener('fullscreenchange', onFsChange)
   }, [presentation, setPresentation])
+
+  // ←/→ cycle between canvas lanes. Ignored while typing in a field or when
+  // a media element is focused (so arrow keys can still scrub a selected
+  // video), and when a modifier is held (leave OS/browser shortcuts alone).
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+      const t = e.target as HTMLElement | null
+      const tag = t?.tagName
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        tag === 'VIDEO' ||
+        tag === 'AUDIO' ||
+        t?.isContentEditable
+      ) {
+        return
+      }
+      e.preventDefault()
+      if (e.key === 'ArrowLeft') prevLane()
+      else nextLane()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [prevLane, nextLane])
 
   const enterPresentation = useCallback(async () => {
     const el = canvasRef.current
@@ -346,6 +391,23 @@ export default function WindowWorkspace(): JSX.Element {
     replaceAll([])
     canvasRef.current?.scrollTo({ top: 0 })
   }, [replaceAll])
+
+  // Delete the current lane. Confirm only when it holds windows, so an
+  // empty scratch lane deletes instantly. The store guarantees at least one
+  // lane always survives (deleting the last one just empties it).
+  const deleteActiveLane = useCallback((): void => {
+    const s = useAppStore.getState()
+    if (s.windows.length > 0) {
+      const ok = window.confirm(
+        `Delete lane ${s.activeLane + 1}? Its ${s.windows.length} window${
+          s.windows.length === 1 ? '' : 's'
+        } will be closed.`
+      )
+      if (!ok) return
+    }
+    removeLane(s.activeLane)
+    canvasRef.current?.scrollTo({ top: 0 })
+  }, [removeLane])
 
   const exitPresentation = useCallback(async () => {
     setPresentation(false)
@@ -384,6 +446,50 @@ export default function WindowWorkspace(): JSX.Element {
       }
     },
     [updateWindow]
+  )
+
+  // Random feature: pull a fresh random sample of media from the whole
+  // account and scatter it across a NEW lane, leaving the current canvas
+  // untouched. `taggedOnly` restricts the pool to the user's tagged files.
+  // Items are laid out in a tidy grid of default-sized cards, then each one
+  // re-fits to its media's aspect ratio as the metadata probe returns.
+  const fillRandomLane = useCallback(
+    async (taggedOnly: boolean) => {
+      let picks: PaneAssignment[]
+      try {
+        picks = await window.api.mega.randomMedia(RANDOM_COUNT, taggedOnly)
+      } catch (err) {
+        window.api.log.error('randomMedia failed', { err: String(err) })
+        return
+      }
+      if (picks.length === 0) {
+        window.alert(
+          taggedOnly
+            ? 'No tagged images or videos found to shuffle.'
+            : 'No images or videos found to shuffle.'
+        )
+        return
+      }
+      // Fresh lane for the random set.
+      addLane()
+      const cw = canvasWidthRef.current || 1200
+      const cardW = 320
+      const cardH = 240
+      const gap = 24
+      const cols = Math.max(1, Math.floor((cw - gap) / (cardW + gap)))
+      picks.forEach((p, i) => {
+        const col = i % cols
+        const row = Math.floor(i / cols)
+        const x = gap + col * (cardW + gap)
+        const y = gap + row * (cardH + gap)
+        const id = addWindow(p, { x, y })
+        // fitWindowToMedia centers on the anchor and subtracts 40 from y, so
+        // offset the anchor to keep the card roughly in its grid cell.
+        void fitWindowToMedia(id, p, x + cardW / 2, y + 40)
+      })
+      canvasRef.current?.scrollTo({ top: 0 })
+    },
+    [addLane, addWindow, fitWindowToMedia]
   )
 
   // Drop onto empty canvas creates a new window at the cursor. clientY is
@@ -440,17 +546,75 @@ export default function WindowWorkspace(): JSX.Element {
           >
             {anyPlaying ? '⏸ pause all' : '▶ play all'}
           </button>
+          <button
+            className={styles.btn}
+            onClick={() => void fillRandomLane(false)}
+            title="Shuffle random images & videos from your account onto a fresh lane"
+          >
+            🎲 random
+          </button>
+          <button
+            className={styles.btn}
+            onClick={() => void fillRandomLane(true)}
+            title="Shuffle your tagged favorites (S+/A+) onto a fresh lane"
+          >
+            🎲 tagged
+          </button>
           <button className={styles.btn} onClick={() => void enterPresentation()}>
             present · fullscreen
           </button>
+
+          <div className={styles.lanes}>
+            <button
+              className={styles.laneArrow}
+              onClick={prevLane}
+              title="previous lane (←)"
+              disabled={lanes.length < 2}
+            >
+              ‹
+            </button>
+            <div className={styles.laneDots}>
+              {lanes.map((_, i) => (
+                <button
+                  key={i}
+                  className={`${styles.laneDot} ${i === activeLane ? styles.laneDotActive : ''}`}
+                  onClick={() => switchLane(i)}
+                  title={`lane ${i + 1}`}
+                  aria-label={`switch to lane ${i + 1}`}
+                />
+              ))}
+            </div>
+            <button
+              className={styles.laneArrow}
+              onClick={nextLane}
+              title="next lane (→)"
+              disabled={lanes.length < 2}
+            >
+              ›
+            </button>
+            <span className={styles.laneLabel}>
+              lane {activeLane + 1}/{lanes.length}
+            </span>
+            <button className={styles.laneAdd} onClick={addLane} title="new empty lane">
+              + lane
+            </button>
+            <button
+              className={styles.laneDelete}
+              onClick={deleteActiveLane}
+              title="delete this lane"
+              aria-label="delete this lane"
+            >
+              🗑
+            </button>
+          </div>
+
           <span className={styles.hint}>
-            drag the title bar to move · drag any edge to resize · scroll down
-            for more canvas · drop files anywhere
+            drag to move · ←/→ switch lanes · drop files anywhere
           </span>
           <button
             className={`${styles.btn} ${styles.btnDanger}`}
             onClick={resetCanvas}
-            title="Close all windows and start fresh"
+            title="Close all windows on this lane and start fresh"
           >
             reset canvas
           </button>
@@ -566,7 +730,7 @@ export default function WindowWorkspace(): JSX.Element {
               >
                 <div className={windowClass} onMouseDown={() => focusWindow(w.id)}>
                   {!presentation && (
-                    <div className={`${styles.titleBar} ${DRAG_HANDLE_CLASS}`}>
+                    <div className={`${styles.header} ${DRAG_HANDLE_CLASS}`}>
                       <span className={styles.title}>{w.assignment?.name ?? 'empty window'}</span>
                       <div className={styles.titleButtons}>
                         {w.assignment && (

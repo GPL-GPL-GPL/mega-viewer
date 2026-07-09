@@ -7,27 +7,19 @@
   overflow: hidden;
 }
 
-.header {
-  padding: var(--space-3) var(--space-4);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--color-text-dim);
-  border-bottom: 1px solid var(--color-border);
-  flex-shrink: 0;
-}
-
 /* Top-level media kind filter. Sits above search and sort: anything selected
    here restricts the corpus every lower control sees, so you can pick
    "Video" once and have folder-search, file-search, tree browsing all
    respect it. Styled as a pill row so the active selection reads as a
-   strong mode-switch rather than a secondary toggle. */
+   strong mode-switch rather than a secondary toggle.
+
+   The control stack (media pills, tag pills, search, sort) is deliberately
+   dense: 4px vertical rhythm, no internal borders — one border under the
+   sort row closes the cluster. Every pixel saved here is a file row. */
 .mediaFilterBar {
   display: flex;
   gap: 4px;
-  padding: var(--space-2) var(--space-3);
-  border-bottom: 1px solid var(--color-border);
+  padding: var(--space-1) var(--space-2) 2px;
   flex-shrink: 0;
 }
 
@@ -37,7 +29,7 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  padding: 5px 6px;
+  padding: 3px 6px;
   background: var(--color-bg-0);
   border: 1px solid var(--color-border);
   color: var(--color-text-dim);
@@ -73,14 +65,13 @@
 .tagFilterBar {
   display: flex;
   gap: 4px;
-  padding: var(--space-2) var(--space-3);
-  border-bottom: 1px solid var(--color-border);
+  padding: 2px var(--space-2);
   flex-shrink: 0;
 }
 
 .tagFilterPill {
   flex: 1;
-  padding: 4px 6px;
+  padding: 3px 6px;
   background: var(--color-bg-0);
   border: 1px solid var(--color-border);
   color: var(--color-text-dim);
@@ -124,14 +115,14 @@
   color: rgb(254, 240, 138);
 }
 
+/* Single row: [Files|Folders] toggle inline with the search input. */
 .searchBar {
   position: relative;
-  padding: var(--space-2) var(--space-3);
-  border-bottom: 1px solid var(--color-border);
+  padding: 2px var(--space-2);
   flex-shrink: 0;
   display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
+  align-items: center;
+  gap: var(--space-1);
 }
 
 .searchModeTabs {
@@ -141,11 +132,11 @@
   background: var(--color-bg-0);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
+  flex-shrink: 0;
 }
 
 .searchModeTab {
-  flex: 1;
-  padding: 4px 8px;
+  padding: 2px 8px;
   background: transparent;
   border: none;
   color: var(--color-text-dim);
@@ -168,9 +159,10 @@
 }
 
 .searchInput {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   box-sizing: border-box;
-  padding: 5px 24px 5px 10px;
+  padding: 3px 24px 3px 8px;
   background: var(--color-bg-0);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
@@ -192,10 +184,9 @@
 
 .searchClear {
   position: absolute;
-  /* Anchor to the input's vertical center: the input sits below the tabs
-     (~28px) + the flex column gap (var(--space-2)) + container padding. */
-  bottom: calc(var(--space-2) + 7px);
-  right: calc(var(--space-3) + 6px);
+  top: 50%;
+  transform: translateY(-50%);
+  right: calc(var(--space-2) + 6px);
   width: 16px;
   height: 16px;
   padding: 0;
@@ -430,7 +421,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
+  padding: 2px var(--space-2) var(--space-1);
   border-bottom: 1px solid var(--color-border);
   flex-shrink: 0;
 }
@@ -446,7 +437,7 @@
 .sortSelect {
   flex: 1;
   min-width: 0;
-  padding: 4px 6px;
+  padding: 2px 6px;
   background: var(--color-bg-0);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);

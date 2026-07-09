@@ -1,5 +1,5 @@
 import { ipcMain } from 'electron'
-import type { AuthStatus, FileTag, FolderEntry, Layout, LoginResult, SearchMode, TagMap } from '@shared/types'
+import type { AuthStatus, FileTag, FolderEntry, Layout, LoginResult, MediaUrls, SearchMode, TagMap } from '@shared/types'
 import { getAuthManager } from './auth-manager'
 import { getMegaClient } from './mega-client'
 import { getStreamProxy } from './stream-proxy'
@@ -63,11 +63,34 @@ export function registerIpc(): void {
     }
   })
 
+  ipcMain.handle('mega:getMediaUrls', async (_e, nodeId: string): Promise<MediaUrls> => {
+    try {
+      const proxy = getStreamProxy()
+      const mega = getMegaClient()
+      return {
+        stream: proxy.issueUrl(nodeId),
+        thumb: mega.hasAttribute(nodeId, 0) ? proxy.issueAttrUrl(nodeId, 0) : null,
+        preview: mega.hasAttribute(nodeId, 1) ? proxy.issueAttrUrl(nodeId, 1) : null
+      }
+    } catch (err) {
+      logError('ipc mega:getMediaUrls failed', err, { nodeId })
+      throw new Error((err as Error).message ?? 'getMediaUrls failed')
+    }
+  })
+
   // Synchronous-ish substring search over the pre-built index. No API
   // traffic, no awaits that can fail — the handler is safe to call on
   // every keystroke.
   ipcMain.handle('mega:search', (_e, query: string, mode?: SearchMode) => {
     return getMegaClient().search(query, mode)
+  })
+
+  // Random media sample over the in-memory index — no API traffic. When
+  // taggedOnly is set we pass the persisted tag map so the pool is limited
+  // to the user's tagged files.
+  ipcMain.handle('mega:randomMedia', (_e, count: number, taggedOnly?: boolean) => {
+    const tags = taggedOnly ? getTagStore().list() : null
+    return getMegaClient().randomMedia(count, tags)
   })
 
   // ---------- layouts ----------
@@ -104,6 +127,10 @@ export function registerIpc(): void {
 
   ipcMain.handle('tags:set', async (_e, nodeId: string, tag: FileTag | null): Promise<void> => {
     getTagStore().set(nodeId, tag)
+  })
+
+  ipcMain.handle('tags:folderSummary', async (): Promise<Record<string, FileTag[]>> => {
+    return getMegaClient().folderTagSummary(getTagStore().list())
   })
 
   // ---------- durations ----------

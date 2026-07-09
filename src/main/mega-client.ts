@@ -1,9 +1,32 @@
 import PQueue from 'p-queue'
 import type { Readable } from 'node:stream'
-import { Storage } from 'megajs'
-import type { FolderEntry, SearchEntry, SearchMode } from '@shared/types'
+import { createDecipheriv } from 'node:crypto'
+import { Storage, File as MegaJsFile } from 'megajs'
+import type {
+  FileTag,
+  FolderEntry,
+  MediaKind,
+  PaneAssignment,
+  SearchEntry,
+  SearchMode,
+  TagMap
+} from '@shared/types'
 import { getLogger, logError } from './logger'
 import { inspectFilename } from './mime'
+
+// megajs parses node metadata in File.prototype.loadMetadata but drops the
+// raw `fa` (file attributes) field, which is the only pointer to Mega's
+// server-generated thumbnails/previews. Patch it once at module load to
+// stash `fa` on the file object so downloadAttribute() can use it later.
+{
+  const proto = (MegaJsFile as unknown as { prototype: Record<string, unknown> }).prototype
+  const original = proto['loadMetadata'] as (aes: unknown, opt: unknown) => void
+  proto['loadMetadata'] = function (this: { fa?: string }, aes: unknown, opt: unknown): void {
+    original.call(this, aes, opt)
+    const fa = (opt as { fa?: unknown })?.fa
+    if (typeof fa === 'string') this.fa = fa
+  }
+}
 
 // MegaClient wraps megajs so the rest of the app never touches the library
 // directly. Every Mega call is throttled through a p-queue because rclone
@@ -23,8 +46,68 @@ interface MegaFileNode {
   timestamp?: number
   directory?: boolean
   children?: MegaFileNode[]
+  parent?: MegaFileNode
+  // Decrypted node key. 32 bytes for files (AES key + meta-MAC merged),
+  // 16 for folders. Needed to decrypt thumbnail/preview attributes.
+  key?: Buffer | null
+  // Raw file-attribute descriptor, e.g. "924:0*AbCdEf_gh/925:1*IjKlMn-op".
+  // Present only when the uploading client generated thumbnails. Retained
+  // by the loadMetadata patch above.
+  fa?: string
   download: (opts: { start?: number; end?: number }) => Readable
   loadAttributes?: () => Promise<void>
+}
+
+// Mega file-attribute types: 0 = thumbnail (~120px JPEG), 1 = preview
+// (~1000px JPEG). Matches the numbers embedded in the `fa` string.
+export type AttrType = 0 | 1
+
+// Pulls the attribute handle for the requested type out of a raw `fa`
+// string. Entries are '/'-separated, each "<bundle>:<type>*<handle>".
+function parseFaHandle(fa: string | undefined, type: AttrType): string | null {
+  if (!fa) return null
+  for (const part of fa.split('/')) {
+    const m = /^(?:\d+:)?(\d+)\*([\w-]+)$/.exec(part.trim())
+    if (m && Number(m[1]) === type) return m[2]
+  }
+  return null
+}
+
+// POSTs the raw 8-byte attribute handle to the storage endpoint returned by
+// `ufa` and unframes the response: [handle(8)][length(4, LE)][ciphertext].
+// Mega's storage nodes accept the POST either at the bare URL or with a
+// trailing path segment depending on server generation, so we try both.
+async function postForAttribute(baseUrl: string, handleBytes: Buffer): Promise<Buffer> {
+  const attempts = [baseUrl, `${baseUrl}/0`]
+  let lastError: Error | null = null
+  for (const url of attempts) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: new Uint8Array(handleBytes)
+      })
+      if (!res.ok) {
+        lastError = new Error(`attribute POST ${url} -> HTTP ${res.status}`)
+        continue
+      }
+      const buf = Buffer.from(await res.arrayBuffer())
+      if (buf.length >= 12 && buf.subarray(0, 8).equals(handleBytes)) {
+        const len = buf.readUInt32LE(8)
+        if (len > 0 && 12 + len <= buf.length && len % 16 === 0) {
+          return buf.subarray(12, 12 + len)
+        }
+      }
+      // Some responses come back unframed (bare ciphertext).
+      if (buf.length > 0 && buf.length % 16 === 0) return buf
+      lastError = new Error(
+        `attribute POST ${url} -> unparseable ${buf.length}-byte response`
+      )
+    } catch (err) {
+      lastError = err as Error
+    }
+  }
+  throw lastError ?? new Error('attribute POST failed')
 }
 
 interface MegaStorage {
@@ -38,6 +121,10 @@ interface MegaStorage {
   // when autoload is on, but must be called manually after fromJSON()
   // because fromJSON explicitly disables autoload/autologin.
   reload: (force?: boolean) => Promise<unknown>
+  // megajs API transport. request() returns a promise when no callback is
+  // passed. Used directly for the `ufa` (get file attribute URL) command,
+  // which megajs doesn't wrap.
+  api: { request: (json: Record<string, unknown>) => Promise<Record<string, unknown>> }
 }
 
 export class MegaClient {
@@ -61,12 +148,28 @@ export class MegaClient {
   // patience and even pathological drives stay well under stack limits.
   private folderSizeCache = new Map<string, number>()
 
+  // Recursive descendant media-kind cache: folder nodeId -> set of every
+  // mediaKind found anywhere below it. Lets the renderer hide folders that
+  // can't contain anything matching an active media filter.
+  private folderKindsCache = new Map<string, Set<MediaKind>>()
+
   // Serialize API calls. Mega's rate limit is not documented; we enforce
   // 1 concurrency and a 750 ms minimum spacing between list operations.
   // Streams bypass this queue entirely since they reuse an already-open file.
   private queue = new PQueue({
     concurrency: 1,
     interval: 750,
+    intervalCap: 1
+  })
+
+  // Separate, softer queue for thumbnail/preview attribute fetches. These
+  // are tiny CDN downloads (plus one lightweight `ufa` command each), and
+  // they'd starve behind the 750 ms listing queue during a hover sweep.
+  // Every result is disk-cached by the stream proxy, so each attribute is
+  // fetched at most once per install.
+  private attrQueue = new PQueue({
+    concurrency: 2,
+    interval: 250,
     intervalCap: 1
   })
 
@@ -142,6 +245,7 @@ export class MegaClient {
     this.searchIndex = []
     this.listCache.clear()
     this.folderSizeCache.clear()
+    this.folderKindsCache.clear()
     getLogger().info('mega: logged out')
   }
 
@@ -167,6 +271,38 @@ export class MegaClient {
       }
     }
     return results
+  }
+
+  // Random sample of visual media (image/video) from the whole account,
+  // drawn from the pre-built searchIndex so it costs no Mega API traffic.
+  // When `taggedTargets` is supplied, only files whose nodeId is a key in
+  // that map are eligible — "random from my favorites". Uses a partial
+  // Fisher-Yates shuffle so we don't copy/sort the entire (possibly huge)
+  // corpus just to pull a dozen items.
+  randomMedia(count: number, taggedTargets?: TagMap | null): PaneAssignment[] {
+    if (!this.storage) return []
+    const pool = this.searchIndex.filter(
+      (e) =>
+        e.kind === 'file' &&
+        (e.mediaKind === 'image' || e.mediaKind === 'video') &&
+        (!taggedTargets || taggedTargets[e.nodeId] !== undefined)
+    )
+    const n = Math.min(count, pool.length)
+    // Partial shuffle: swap the first n slots with random later slots.
+    const idx = pool.map((_, i) => i)
+    for (let i = 0; i < n; i++) {
+      const j = i + Math.floor(Math.random() * (idx.length - i))
+      ;[idx[i], idx[j]] = [idx[j], idx[i]]
+    }
+    return idx.slice(0, n).map((i) => {
+      const e = pool[i]
+      return {
+        megaNodeId: e.nodeId,
+        name: e.name,
+        mediaKind: e.mediaKind,
+        mimeType: e.mimeType
+      }
+    })
   }
 
   async listFolder(nodeId: string | 'root'): Promise<FolderEntry[]> {
@@ -200,7 +336,8 @@ export class MegaClient {
             kind: 'folder',
             mediaKind: 'other',
             size: this.computeFolderSize(child),
-            timestamp: timestampMs
+            timestamp: timestampMs,
+            containsKinds: [...this.computeFolderKinds(child)]
           }
         }
         const { mime, kind } = inspectFilename(name)
@@ -269,6 +406,96 @@ export class MegaClient {
     return node.download({ start: range.start, end: range.end })
   }
 
+  // True when Mega has a server-side attribute (thumbnail/preview) for the
+  // node. Absent for files uploaded by clients that never generated them.
+  hasAttribute(nodeId: string, type: AttrType): boolean {
+    const node = this.nodeIndex.get(nodeId)
+    return parseFaHandle(node?.fa, type) !== null
+  }
+
+  // Downloads and decrypts a thumbnail (type 0) or preview (type 1) JPEG.
+  //
+  // Protocol (not wrapped by megajs): ask the command API for an attribute
+  // endpoint via {a:'ufa', fah, ssl:1, r:1}, POST the raw 8-byte attribute
+  // handle to the returned URL, and get back framed records of
+  // [handle(8)][length(4, LE)][ciphertext]. The payload is AES-128-CBC with
+  // a zero IV under the file's key — for files the stored 32-byte key is
+  // (key || meta-mac) XOR-merged, so the AES key is bytes 0-15 ^ 16-31.
+  async downloadAttribute(nodeId: string, type: AttrType): Promise<Buffer> {
+    const node = this.nodeIndex.get(nodeId)
+    if (!node) throw new Error(`unknown node: ${nodeId}`)
+    const handle = parseFaHandle(node.fa, type)
+    if (!handle) throw new Error(`node has no type-${type} attribute: ${nodeId}`)
+    const key = node.key
+    if (!key || key.length < 32) throw new Error(`node key unavailable: ${nodeId}`)
+    if (!this.storage) throw new Error('not logged in')
+
+    return this.attrQueue.add(async () => {
+      const resp = await this.storage!.api.request({ a: 'ufa', fah: handle, ssl: 1, r: 1 })
+      const base = typeof resp['p'] === 'string' ? (resp['p'] as string) : null
+      if (!base) throw new Error('ufa returned no endpoint URL')
+
+      const handleBytes = Buffer.from(handle.replace(/-/g, '+').replace(/_/g, '/'), 'base64')
+      const payload = await postForAttribute(base, handleBytes)
+
+      const aesKey = Buffer.alloc(16)
+      for (let i = 0; i < 16; i++) aesKey[i] = key[i] ^ key[i + 16]
+      const decipher = createDecipheriv('aes-128-cbc', aesKey, Buffer.alloc(16))
+      decipher.setAutoPadding(false)
+      return Buffer.concat([decipher.update(payload), decipher.final()])
+    }) as Promise<Buffer>
+  }
+
+  // Set of media kinds present anywhere under a folder, for filter-aware
+  // folder visibility. Returns [] for unknown nodes.
+  getFolderKinds(nodeId: string): MediaKind[] {
+    const node = this.nodeIndex.get(nodeId)
+    if (!node) return []
+    return [...this.computeFolderKinds(node)]
+  }
+
+  private computeFolderKinds(node: MegaFileNode): Set<MediaKind> {
+    if (!node.directory) {
+      return new Set([inspectFilename(node.name ?? '').kind])
+    }
+    if (node.nodeId) {
+      const cached = this.folderKindsCache.get(node.nodeId)
+      if (cached) return cached
+    }
+    const kinds = new Set<MediaKind>()
+    for (const child of node.children ?? []) {
+      if (!child) continue
+      for (const k of this.computeFolderKinds(child)) kinds.add(k)
+    }
+    if (node.nodeId) this.folderKindsCache.set(node.nodeId, kinds)
+    return kinds
+  }
+
+  // For each folder that (transitively) contains a tagged file, the set of
+  // tags found below it. Walks up the parent chain from every tagged node —
+  // O(tags × depth), trivially cheap. Renderer uses this to decide which
+  // folders remain visible under an active tag filter.
+  folderTagSummary(tags: TagMap): Record<string, FileTag[]> {
+    const acc = new Map<string, Set<FileTag>>()
+    for (const [nodeId, tag] of Object.entries(tags)) {
+      let ancestor = this.nodeIndex.get(nodeId)?.parent
+      while (ancestor) {
+        if (ancestor.nodeId) {
+          let set = acc.get(ancestor.nodeId)
+          if (!set) {
+            set = new Set()
+            acc.set(ancestor.nodeId, set)
+          }
+          set.add(tag)
+        }
+        ancestor = ancestor.parent
+      }
+    }
+    const out: Record<string, FileTag[]> = {}
+    for (const [folderId, set] of acc) out[folderId] = [...set]
+    return out
+  }
+
   // Recursive walk to pre-index every visible node's id so we can open
   // files by id later without asking the user to walk the tree first. Also
   // builds `searchIndex`, a flat array of every non-root node with its
@@ -282,6 +509,7 @@ export class MegaClient {
     this.nodeIndex.clear()
     this.searchIndex = []
     this.folderSizeCache.clear()
+    this.folderKindsCache.clear()
     if (!root) {
       getLogger().warn('mega: indexTree called with empty root')
       return
@@ -315,7 +543,8 @@ export class MegaClient {
             kind: 'folder',
             mediaKind: 'other',
             size: this.computeFolderSize(node),
-            timestamp: timestampMs
+            timestamp: timestampMs,
+            containsKinds: [...this.computeFolderKinds(node)]
           })
         } else {
           const { mime, kind } = inspectFilename(node.name)

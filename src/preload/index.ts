@@ -6,6 +6,8 @@ import type {
   FolderEntry,
   Layout,
   LoginResult,
+  MediaUrls,
+  PaneAssignment,
   SearchEntry,
   SearchMode,
   TagMap
@@ -26,8 +28,12 @@ const api: Api = {
       ipcRenderer.invoke('mega:listFolder', nodeId),
     getStreamUrl: (nodeId: string): Promise<string> =>
       ipcRenderer.invoke('mega:getStreamUrl', nodeId),
+    getMediaUrls: (nodeId: string): Promise<MediaUrls> =>
+      ipcRenderer.invoke('mega:getMediaUrls', nodeId),
     search: (query: string, mode?: SearchMode): Promise<SearchEntry[]> =>
-      ipcRenderer.invoke('mega:search', query, mode)
+      ipcRenderer.invoke('mega:search', query, mode),
+    randomMedia: (count: number, taggedOnly?: boolean): Promise<PaneAssignment[]> =>
+      ipcRenderer.invoke('mega:randomMedia', count, taggedOnly)
   },
   layouts: {
     list: (): Promise<string[]> => ipcRenderer.invoke('layouts:list'),
@@ -43,7 +49,9 @@ const api: Api = {
   tags: {
     list: (): Promise<TagMap> => ipcRenderer.invoke('tags:list'),
     set: (nodeId: string, tag: FileTag | null): Promise<void> =>
-      ipcRenderer.invoke('tags:set', nodeId, tag)
+      ipcRenderer.invoke('tags:set', nodeId, tag),
+    folderSummary: (): Promise<Record<string, FileTag[]>> =>
+      ipcRenderer.invoke('tags:folderSummary')
   },
   durations: {
     list: (): Promise<Record<string, number>> => ipcRenderer.invoke('durations:list'),

@@ -7,8 +7,9 @@ import styles from './PresetsBar.module.css'
 // a tiny inline prompt rather than a modal to keep scope small.
 
 export default function PresetsBar(): JSX.Element {
-  const windows = useAppStore((s) => s.windows)
   const replaceAll = useAppStore((s) => s.replaceAll)
+  const collectLanes = useAppStore((s) => s.collectLanes)
+  const restoreSession = useAppStore((s) => s.restoreSession)
 
   const [presets, setPresets] = useState<string[]>([])
   const [selected, setSelected] = useState('')
@@ -34,22 +35,33 @@ export default function PresetsBar(): JSX.Element {
       try {
         const layout = await window.api.layouts.load(name)
         if (layout) {
-          replaceAll(layout.windows ?? [])
+          // Multi-lane presets restore every canvas; older single-lane
+          // presets (only `windows`) drop into the active lane as before.
+          if (layout.lanes && layout.lanes.length > 0) {
+            restoreSession(layout.lanes, layout.activeLane)
+          } else {
+            replaceAll(layout.windows ?? [])
+          }
           setSelected(name)
         }
       } catch (err) {
         window.api.log.error('layout load failed', { err: String(err), name })
       }
     },
-    [replaceAll]
+    [replaceAll, restoreSession]
   )
 
   const onSave = useCallback(async () => {
     const name = draftName.trim()
     if (!name) return
+    // Capture the whole workspace — every lane plus which one is active —
+    // not just the canvas currently on screen.
+    const { lanes: allLanes, activeLane: active } = collectLanes()
     const layout: Layout = {
       name,
-      windows,
+      windows: allLanes[active]?.windows ?? [],
+      lanes: allLanes,
+      activeLane: active,
       savedAt: Date.now()
     }
     try {
@@ -61,7 +73,7 @@ export default function PresetsBar(): JSX.Element {
     } catch (err) {
       window.api.log.error('layout save failed', { err: String(err), name })
     }
-  }, [draftName, windows, refresh])
+  }, [draftName, collectLanes, refresh])
 
   const onDelete = useCallback(async () => {
     if (!selected) return

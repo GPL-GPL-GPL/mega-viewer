@@ -7,6 +7,7 @@ export default function App(): JSX.Element {
   const phase = useAppStore((s) => s.auth.phase)
   const setAuth = useAppStore((s) => s.setAuth)
   const replaceAll = useAppStore((s) => s.replaceAll)
+  const restoreSession = useAppStore((s) => s.restoreSession)
 
   // On mount: check if main process already restored a session for us.
   useEffect(() => {
@@ -20,7 +21,10 @@ export default function App(): JSX.Element {
           // Try to restore the last workspace session.
           try {
             const last = await window.api.layouts.loadLastSession()
-            if (last) {
+            if (last?.lanes && last.lanes.length > 0) {
+              restoreSession(last.lanes, last.activeLane)
+            } else if (last) {
+              // Legacy single-lane session: wrap its windows in one lane.
               replaceAll(last.windows ?? [])
             }
           } catch (err) {
@@ -37,7 +41,7 @@ export default function App(): JSX.Element {
     return () => {
       cancelled = true
     }
-  }, [setAuth, replaceAll])
+  }, [setAuth, replaceAll, restoreSession])
 
   if (phase === 'unknown') {
     return (

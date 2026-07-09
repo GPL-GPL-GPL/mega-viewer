@@ -17,6 +17,22 @@ export interface FolderEntry {
   // node types.
   timestamp?: number
   mimeType?: string
+  // Folders only: every mediaKind present anywhere below this folder,
+  // computed once per login by the main process. Drives filter-aware
+  // folder visibility (a folder with no audio inside hides under the
+  // audio filter).
+  containsKinds?: MediaKind[]
+}
+
+// Everything the renderer needs to display a file: the full-quality stream
+// plus Mega's server-generated thumbnail (~120px) and preview (~1000px)
+// JPEGs when they exist. thumb/preview are null for files uploaded by
+// clients that never generated attributes (rclone, scripts) — callers fall
+// back to `stream`.
+export interface MediaUrls {
+  stream: string
+  thumb: string | null
+  preview: string | null
 }
 
 // Flat search result: everything a FolderEntry has, plus the parent folder
@@ -85,10 +101,24 @@ export interface WindowDescriptor {
   loopB?: number | null
 }
 
+// One canvas "lane": an independent set of windows plus the monotonic
+// counters that would otherwise live at the top of the store. The user
+// cycles between lanes with the arrow keys; each is its own arrangement.
+export interface LaneSnapshot {
+  windows: WindowDescriptor[]
+  nextId: number
+  topZ: number
+}
+
 export interface Layout {
   name: string
   windows: WindowDescriptor[]
   savedAt: number
+  // Multi-lane sessions. Optional so old single-lane last-session files and
+  // named presets (which only carry `windows`) still load — callers fall
+  // back to wrapping `windows` in a single lane when this is absent.
+  lanes?: LaneSnapshot[]
+  activeLane?: number
 }
 
 // IPC surface exposed to the renderer via contextBridge.
@@ -101,7 +131,12 @@ export interface Api {
   mega: {
     listFolder: (nodeId: string | 'root') => Promise<FolderEntry[]>
     getStreamUrl: (nodeId: string) => Promise<string>
+    getMediaUrls: (nodeId: string) => Promise<MediaUrls>
     search: (query: string, mode?: SearchMode) => Promise<SearchEntry[]>
+    // Random sample of media files drawn from the entire logged-in account.
+    // `taggedOnly` restricts the pool to files the user has tagged (S+/A+).
+    // Returns ready-to-drop pane assignments (images + videos only).
+    randomMedia: (count: number, taggedOnly?: boolean) => Promise<PaneAssignment[]>
   }
   layouts: {
     list: () => Promise<string[]>
@@ -114,6 +149,10 @@ export interface Api {
   tags: {
     list: () => Promise<TagMap>
     set: (nodeId: string, tag: FileTag | null) => Promise<void>
+    // Folder nodeId -> distinct tags on files anywhere below it. Folders
+    // with no tagged descendants are absent. Used to hide folders that
+    // can't satisfy an active tag filter.
+    folderSummary: () => Promise<Record<string, FileTag[]>>
   }
   // Video duration probe cache, keyed by Mega nodeId, value in seconds.
   // Only successfully-probed durations are persisted; failures retry on
