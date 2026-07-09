@@ -10,10 +10,12 @@
     "dev": "node scripts/launch.mjs electron-vite dev",
     "build": "electron-vite build",
     "start": "node scripts/launch.mjs electron-vite preview",
+    "app": "node scripts/desktop-launch.mjs",
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json",
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
-    "dist:win": "electron-vite build && node scripts/launch.mjs electron-builder --win --x64"
+    "dist:win": "electron-vite build && node scripts/launch.mjs electron-builder --win --x64",
+    "ship": "npm run typecheck && npm run dist:win"
   },
   "dependencies": {
     "megajs": "^1.3.9",
