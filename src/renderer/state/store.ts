@@ -86,15 +86,20 @@ export const useAppStore = create<AppState>((set, get) => ({
       windows: s.windows.map((w) => (w.id === id ? { ...w, ...patch } : w))
     })),
 
+  // Reassigning content invalidates any loop points the user authored
+  // against the previous file — the seconds wouldn't map to anything
+  // meaningful in the new clip.
   assignWindow: (id, assignment) =>
     set((s) => ({
-      windows: s.windows.map((w) => (w.id === id ? { ...w, assignment } : w))
+      windows: s.windows.map((w) =>
+        w.id === id ? { ...w, assignment, loopA: null, loopB: null } : w
+      )
     })),
 
   clearAssignment: (id) =>
     set((s) => ({
       windows: s.windows.map((w) =>
-        w.id === id ? { ...w, assignment: undefined } : w
+        w.id === id ? { ...w, assignment: undefined, loopA: null, loopB: null } : w
       )
     })),
 

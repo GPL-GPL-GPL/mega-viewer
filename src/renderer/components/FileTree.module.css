@@ -416,6 +416,14 @@
   opacity: 0.8;
 }
 
+/* Inline next to size, separated by a middot. Tabular-numerics from
+   .metaStack keeps the colons aligned. */
+.metaDuration {
+  white-space: nowrap;
+  color: var(--color-accent);
+  opacity: 0.85;
+}
+
 /* Sort dropdown lives in its own row above the tree, mirroring the
    search bar styling so the sidebar reads as one stack of controls. */
 .sortBar {

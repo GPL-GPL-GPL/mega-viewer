@@ -124,9 +124,146 @@ function formatDate(ms: number | undefined): string {
 // in-place on the children of every FolderNode at render time. Folders
 // always lead files (a file mixed in with folders is jarring); within each
 // kind, the chosen comparator decides order.
-type SortMode = 'name' | 'sizeDesc' | 'sizeAsc' | 'dateDesc' | 'dateAsc'
+//
+// durationDesc/Asc need per-file probes since Mega doesn't surface
+// duration in folder metadata — see durationCache below. Probes only run
+// when one of these sorts is active.
+type SortMode =
+  | 'name'
+  | 'sizeDesc'
+  | 'sizeAsc'
+  | 'dateDesc'
+  | 'dateAsc'
+  | 'durationDesc'
+  | 'durationAsc'
 
 const SortContext = createContext<SortMode>('name')
+
+// Video duration cache. Populated lazily by probeVideoDuration when the
+// user picks a duration-based sort. Cache is keyed by nodeId and lives
+// for the renderer's lifetime — durations don't change for the same Mega
+// node, so re-probing on every folder reopen would be pure waste.
+// Values: number = duration in seconds, null = probed and unusable
+// (corrupt header, network error). A missing key means "not probed yet".
+const durationCache = new Map<string, number | null>()
+
+// Tracks active probes so we don't re-enqueue an in-flight nodeId.
+const durationInFlight = new Set<string>()
+
+// FIFO queue of nodeIds waiting to be probed, drained by pumpDurationProbes.
+const durationQueue: string[] = []
+let durationActive = 0
+
+// 4 is a hand-tuned ceiling: low enough that hover-prefetch still has
+// headroom under the browser's 6-per-origin HTTP cap, high enough that
+// a folder of 50 videos populates in tens of seconds rather than minutes.
+const DURATION_PROBE_CONCURRENCY = 4
+
+// Listeners notified after a batch of probes completes. Wrapped in rAF
+// so 100 probes finishing in quick succession trigger one React re-render
+// instead of 100. FileTree subscribes here and bumps its version state.
+const durationListeners = new Set<() => void>()
+let durationNotifyScheduled = false
+function notifyDurationListeners(): void {
+  if (durationNotifyScheduled) return
+  durationNotifyScheduled = true
+  requestAnimationFrame(() => {
+    durationNotifyScheduled = false
+    for (const cb of durationListeners) cb()
+  })
+}
+function subscribeDurationCache(cb: () => void): () => void {
+  durationListeners.add(cb)
+  return () => durationListeners.delete(cb)
+}
+
+// Probe one video by spinning up an off-DOM <video preload=metadata>.
+// Chromium fetches just the container header (a few KB) which is enough
+// to populate the .duration property. The element is detached the moment
+// we have the value; the GC reclaims the decoder shortly after.
+//
+// Successful probes get persisted to disk via the main-process duration
+// store so subsequent sessions skip the network round-trip entirely.
+// Failures stay in memory only — re-trying next session may succeed.
+async function probeVideoDuration(nodeId: string): Promise<void> {
+  try {
+    const url = urlCache.get(nodeId) ?? (await window.api.mega.getStreamUrl(nodeId))
+    urlCache.set(nodeId, url)
+    const duration = await new Promise<number | null>((resolve) => {
+      const v = document.createElement('video')
+      v.preload = 'metadata'
+      v.muted = true
+      v.onloadedmetadata = (): void => {
+        resolve(isFinite(v.duration) && v.duration > 0 ? v.duration : null)
+        v.src = ''
+      }
+      v.onerror = (): void => resolve(null)
+      v.src = url
+    })
+    durationCache.set(nodeId, duration)
+    if (duration != null) {
+      window.api.durations.set(nodeId, duration).catch((err) => {
+        window.api.log.error('durations:set failed', { err: String(err), nodeId })
+      })
+    }
+  } catch {
+    durationCache.set(nodeId, null)
+  }
+}
+
+function pumpDurationProbes(): void {
+  while (durationActive < DURATION_PROBE_CONCURRENCY && durationQueue.length > 0) {
+    const id = durationQueue.shift()!
+    if (durationCache.has(id) || durationInFlight.has(id)) continue
+    durationActive++
+    durationInFlight.add(id)
+    void probeVideoDuration(id).finally(() => {
+      durationActive--
+      durationInFlight.delete(id)
+      notifyDurationListeners()
+      pumpDurationProbes()
+    })
+  }
+}
+
+// Public entry point: callers hand over any list of entries; we filter
+// to unprobed videos and enqueue them. Idempotent — safe to call from
+// effects that re-fire on every sort/version bump.
+function enqueueDurationProbes(entries: FolderEntry[]): void {
+  for (const e of entries) {
+    if (e.kind !== 'file' || e.mediaKind !== 'video') continue
+    if (durationCache.has(e.nodeId)) continue
+    if (durationInFlight.has(e.nodeId)) continue
+    if (durationQueue.includes(e.nodeId)) continue
+    durationQueue.push(e.nodeId)
+  }
+  pumpDurationProbes()
+}
+
+// version bumps after every notified batch — sort-using memos depend on
+// it so the visible order reflows as probes resolve.
+const DurationVersionContext = createContext<number>(0)
+
+// Compact duration formatter. Drops the hour segment when not needed so
+// short clips read "0:42" rather than "0:00:42".
+function formatDuration(s: number | null | undefined): string {
+  if (s == null || !isFinite(s) || s < 0) return ''
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const sec = Math.floor(s % 60)
+  if (h > 0) {
+    return `${h}:${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`
+  }
+  return `${m}:${sec.toString().padStart(2, '0')}`
+}
+
+// Comparator helper for duration sorts. Non-video files and unprobed
+// videos return null so they sink to the bottom regardless of direction.
+function durationFor(e: FolderEntry): number | null {
+  if (e.kind !== 'file' || e.mediaKind !== 'video') return null
+  const v = durationCache.get(e.nodeId)
+  return v ?? null
+}
 
 // Top-level restrictions applied to every file list this component renders —
 // root tree, each FolderNode's children, and flat search results. Folders
@@ -175,6 +312,20 @@ function compareEntries(a: FolderEntry, b: FolderEntry, mode: SortMode): number 
       return (b.timestamp ?? 0) - (a.timestamp ?? 0)
     case 'dateAsc':
       return (a.timestamp ?? Number.MAX_SAFE_INTEGER) - (b.timestamp ?? Number.MAX_SAFE_INTEGER)
+    case 'durationDesc':
+    case 'durationAsc': {
+      // Two-bucket sort: knowns sorted by duration, unknowns (non-videos
+      // and unprobed videos) sink to the bottom and tiebreak by name so
+      // the "still loading" group reads coherently while probes resolve.
+      const da = durationFor(a)
+      const db = durationFor(b)
+      if (da == null && db == null) {
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+      }
+      if (da == null) return 1
+      if (db == null) return -1
+      return mode === 'durationDesc' ? db - da : da - db
+    }
     case 'name':
     default:
       return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
@@ -308,11 +459,25 @@ function FileRow({ entry, path }: { entry: FolderEntry; path?: string }): JSX.El
       )}
       <TagButton nodeId={entry.nodeId} />
       <div className={styles.metaStack}>
-        <span className={styles.metaSize}>{formatSize(entry.size)}</span>
+        <span className={styles.metaSize}>
+          {formatSize(entry.size)}
+          {entry.mediaKind === 'video' && <VideoDurationLabel nodeId={entry.nodeId} />}
+        </span>
         {entry.timestamp && <span className={styles.metaDate}>{formatDate(entry.timestamp)}</span>}
       </div>
     </div>
   )
+}
+
+// Sits inside the size row for video files; shows nothing until a probe
+// resolves a duration, then "· 12:34" appears in-line. Isolated as its
+// own component so only video rows subscribe to the duration version
+// context — non-video rows don't re-render when probes complete.
+function VideoDurationLabel({ nodeId }: { nodeId: string }): JSX.Element | null {
+  useContext(DurationVersionContext)
+  const d = durationCache.get(nodeId)
+  if (d == null) return null
+  return <span className={styles.metaDuration}> · {formatDuration(d)}</span>
 }
 
 // Search-only row for a folder match. Folders can't be dragged into a window
@@ -402,6 +567,10 @@ function FolderRow({
   const expanded = state?.expanded ?? false
   const sortMode = useContext(SortContext)
   const filterCtx = useContext(FilterContext)
+  // Subscribe to the duration version so the memo reflows when probes
+  // resolve. Read but otherwise unused under non-duration sorts; the
+  // overhead is one context read per render.
+  const durationVersion = useContext(DurationVersionContext)
   // Sort each folder's children at render time using the live sort mode,
   // then apply media + tag filters on top. The list itself is the cached
   // server response, so this is cheap and re-runs only when an input
@@ -409,8 +578,20 @@ function FolderRow({
   const sortedChildren = useMemo(
     () =>
       state?.loaded ? applyFilters(sortEntries(state.children, sortMode), filterCtx) : [],
-    [state?.loaded, state?.children, sortMode, filterCtx]
+    // durationVersion participates so sorted order updates as durations
+    // arrive; under non-duration sorts the comparator ignores it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [state?.loaded, state?.children, sortMode, filterCtx, durationVersion]
   )
+
+  // Lazy duration probes: only when the user is sorting by duration and
+  // this folder's children are loaded. Idempotent via the cache + queue
+  // dedupe inside enqueueDurationProbes.
+  useEffect(() => {
+    if (sortMode !== 'durationDesc' && sortMode !== 'durationAsc') return
+    if (!state?.loaded) return
+    enqueueDurationProbes(state.children)
+  }, [sortMode, state?.loaded, state?.children])
   return (
     <>
       <div
@@ -531,9 +712,41 @@ export default function FileTree(): JSX.Element {
   const [tagFilter, setTagFilter] = useState<TagFilter>('all')
   const [results, setResults] = useState<SearchEntry[]>([])
   const [sortMode, setSortMode] = useState<SortMode>('name')
+  // Bumped by the module-level probe pipeline (via subscribe below) so
+  // every sort memo re-runs as durations arrive. Stored in state — not a
+  // ref — because re-renders are exactly what we need.
+  const [durationVersion, setDurationVersion] = useState(0)
   // Live view of the tag map from the global store so the filter re-applies
   // the moment the user tags or untags a file.
   const tags = useAppStore((s) => s.tags)
+
+  // Bridge module-level probe completions into React state.
+  useEffect(() => {
+    return subscribeDurationCache(() => setDurationVersion((v) => v + 1))
+  }, [])
+
+  // Hydrate the in-memory duration cache from disk once per renderer
+  // lifetime. Subsequent sessions skip the network probe for any file
+  // whose duration is already on disk. Failures are non-fatal — we just
+  // start cold and re-probe on demand.
+  useEffect(() => {
+    let cancelled = false
+    window.api.durations
+      .list()
+      .then((map) => {
+        if (cancelled) return
+        for (const [nodeId, duration] of Object.entries(map)) {
+          if (!durationCache.has(nodeId)) durationCache.set(nodeId, duration)
+        }
+        setDurationVersion((v) => v + 1)
+      })
+      .catch((err) => {
+        window.api.log.error('durations:list failed', { err: String(err) })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   // Track the currently-pending hover so an in-flight URL fetch can decide
   // whether its result is still relevant when it resolves.
@@ -754,8 +967,17 @@ export default function FileTree(): JSX.Element {
 
   const sortedRoot = useMemo(
     () => applyFilters(sortEntries(root, sortMode), filterCtx),
-    [root, sortMode, filterCtx]
+    // durationVersion: re-sort as probes resolve under duration modes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [root, sortMode, filterCtx, durationVersion]
   )
+
+  // Kick off duration probes for the root listing when the user picks a
+  // duration sort. Subfolders are handled by FolderRow's own effect.
+  useEffect(() => {
+    if (sortMode !== 'durationDesc' && sortMode !== 'durationAsc') return
+    enqueueDurationProbes(root)
+  }, [sortMode, root])
 
   // Keep the hover-handler's ref snapshots in sync with the live state so
   // buildVisibleFiles walks the same view the user is looking at.
@@ -788,8 +1010,16 @@ export default function FileTree(): JSX.Element {
   // the user flow of "find a folder whose contents are S+ videos".
   const sortedResults = useMemo(
     () => applyFilters(sortEntries(results, sortMode), filterCtx) as SearchEntry[],
-    [results, sortMode, filterCtx]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [results, sortMode, filterCtx, durationVersion]
   )
+
+  // Probe search-result videos under duration sorts too — search ignores
+  // folder structure so the FolderRow effect doesn't cover them.
+  useEffect(() => {
+    if (sortMode !== 'durationDesc' && sortMode !== 'durationAsc') return
+    enqueueDurationProbes(results)
+  }, [sortMode, results])
 
   const searchContent = useMemo(() => {
     if (!searchActive) return null
@@ -817,6 +1047,7 @@ export default function FileTree(): JSX.Element {
   return (
     <HoverContext.Provider value={hoverHandlers}>
      <SortContext.Provider value={sortMode}>
+      <DurationVersionContext.Provider value={durationVersion}>
       <FilterContext.Provider value={filterCtx}>
       <ExpandedFolderContext.Provider value={folderRegistryRef.current}>
       <div className={styles.container}>
@@ -927,6 +1158,8 @@ export default function FileTree(): JSX.Element {
             <option value="dateAsc">Date added (oldest)</option>
             <option value="sizeDesc">Size (largest)</option>
             <option value="sizeAsc">Size (smallest)</option>
+            <option value="durationDesc">Video length (longest)</option>
+            <option value="durationAsc">Video length (shortest)</option>
           </select>
         </div>
         <div className={styles.scroll}>
@@ -947,6 +1180,7 @@ export default function FileTree(): JSX.Element {
       )}
       </ExpandedFolderContext.Provider>
       </FilterContext.Provider>
+      </DurationVersionContext.Provider>
      </SortContext.Provider>
     </HoverContext.Provider>
   )

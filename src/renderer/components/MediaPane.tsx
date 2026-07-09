@@ -13,6 +13,11 @@ import styles from './MediaPane.module.css'
 interface Props {
   assignment?: PaneAssignment
   onAssign: (assignment: PaneAssignment) => void
+  // Loop points live in the window descriptor (in the store) so they
+  // survive layout save/load and reflect through this pane on hydrate.
+  loopA: number | null
+  loopB: number | null
+  onLoopChange: (patch: { loopA?: number | null; loopB?: number | null }) => void
 }
 
 // A single window body. Resolves a stream URL from the main process and
@@ -184,22 +189,18 @@ function ZoomableImage({
   )
 }
 
-export default function MediaPane({ assignment, onAssign }: Props): JSX.Element {
+export default function MediaPane({
+  assignment,
+  onAssign,
+  loopA,
+  loopB,
+  onLoopChange
+}: Props): JSX.Element {
   const [url, setUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
   const paneRef = useRef<HTMLDivElement>(null)
-  // Custom A/B loop points (in seconds). Either may be null independently;
-  // the loop only activates once both are set. Reset on assignment change so
-  // a new file doesn't inherit stale points from the previous one.
-  const [loopA, setLoopA] = useState<number | null>(null)
-  const [loopB, setLoopB] = useState<number | null>(null)
-
-  useEffect(() => {
-    setLoopA(null)
-    setLoopB(null)
-  }, [assignment])
 
   // Loop enforcement: when currentTime crosses the upper bound, seek back to
   // the lower. timeupdate fires ~4×/sec in Chromium, which gives up to a
@@ -219,16 +220,17 @@ export default function MediaPane({ assignment, onAssign }: Props): JSX.Element 
 
   const setA = (): void => {
     const el = videoRef.current
-    if (el) setLoopA(el.currentTime)
+    if (el) onLoopChange({ loopA: el.currentTime })
   }
   const setB = (): void => {
     const el = videoRef.current
-    if (el) setLoopB(el.currentTime)
+    if (el) onLoopChange({ loopB: el.currentTime })
   }
   const clearLoop = (): void => {
-    setLoopA(null)
-    setLoopB(null)
+    onLoopChange({ loopA: null, loopB: null })
   }
+  const setLoopA = (t: number): void => onLoopChange({ loopA: t })
+  const setLoopB = (t: number): void => onLoopChange({ loopB: t })
   const loopActive = loopA !== null && loopB !== null
 
   // Resolve the stream URL whenever the assignment changes.

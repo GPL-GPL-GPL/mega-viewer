@@ -5,6 +5,7 @@ import { getMegaClient } from './mega-client'
 import { getStreamProxy } from './stream-proxy'
 import { getLayoutStore } from './layout-store'
 import { getTagStore } from './tag-store'
+import { getDurationStore } from './duration-store'
 import { getLogger, logError } from './logger'
 
 // Central registration of every IPC channel the preload bridge exposes.
@@ -103,6 +104,16 @@ export function registerIpc(): void {
 
   ipcMain.handle('tags:set', async (_e, nodeId: string, tag: FileTag | null): Promise<void> => {
     getTagStore().set(nodeId, tag)
+  })
+
+  // ---------- durations ----------
+
+  ipcMain.handle('durations:list', async (): Promise<Record<string, number>> => {
+    return getDurationStore().list()
+  })
+
+  ipcMain.handle('durations:set', async (_e, nodeId: string, duration: number): Promise<void> => {
+    getDurationStore().set(nodeId, duration)
   })
 
   // ---------- log ----------

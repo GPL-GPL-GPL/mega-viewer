@@ -33,6 +33,80 @@ const SNAP_THRESHOLD = 8
 // Empty space below the lowest window. Big enough that dropping "at the
 // bottom" gives you room to arrange before the buffer shifts further down.
 const BOTTOM_BUFFER = 600
+// Title bar height in pixels — must match .titleBar height in the CSS
+// module. The body of the window is window.height - this, so to make
+// media flush (no letterbox) we set window.height = mediaBodyHeight + this.
+const TITLE_BAR_HEIGHT = 30
+// Caps for the auto-fit-on-drop size. Without these a 4K asset would
+// span the whole canvas; with them, native size wins up to the cap.
+const FIT_MAX_BODY_WIDTH = 900
+const FIT_MAX_BODY_HEIGHT = 700
+
+// Off-DOM probe to read an image's natural pixel dimensions. Resolves
+// null on any failure so the caller can fall back to the default size
+// rather than throwing.
+function probeImageSize(url: string): Promise<{ w: number; h: number } | null> {
+  return new Promise((resolve) => {
+    const img = new Image()
+    img.onload = (): void => resolve({ w: img.naturalWidth, h: img.naturalHeight })
+    img.onerror = (): void => resolve(null)
+    img.src = url
+  })
+}
+
+// Same idea for video. preload='metadata' makes Chromium fetch just the
+// container header (kilobytes, not the full stream) which is enough to
+// read videoWidth/Height. Muting avoids autoplay-policy warnings even
+// though we never call play().
+function probeVideoSize(url: string): Promise<{ w: number; h: number } | null> {
+  return new Promise((resolve) => {
+    const v = document.createElement('video')
+    v.preload = 'metadata'
+    v.muted = true
+    v.onloadedmetadata = (): void => {
+      resolve({ w: v.videoWidth, h: v.videoHeight })
+      v.src = ''
+    }
+    v.onerror = (): void => resolve(null)
+    v.src = url
+  })
+}
+
+// Pick a window size whose body matches the media's aspect ratio so
+// MediaPane's object-fit:contain has nothing to letterbox. We cap by
+// native size (never upscale beyond pixels) and by canvas/global maxes,
+// then add the title bar height to get the full window height.
+function sizeFromMedia(
+  mw: number,
+  mh: number,
+  canvasWidth: number
+): { width: number; height: number } {
+  if (!mw || !mh) return { width: 560, height: 360 }
+  const aspect = mw / mh
+  const widthCeiling =
+    canvasWidth > 0
+      ? Math.min(FIT_MAX_BODY_WIDTH, Math.round(canvasWidth * 0.7))
+      : FIT_MAX_BODY_WIDTH
+  let bodyW = Math.min(mw, widthCeiling)
+  let bodyH = bodyW / aspect
+  if (bodyH > FIT_MAX_BODY_HEIGHT) {
+    bodyH = FIT_MAX_BODY_HEIGHT
+    bodyW = bodyH * aspect
+  }
+  if (bodyW < MIN_SIZE.width) {
+    bodyW = MIN_SIZE.width
+    bodyH = bodyW / aspect
+  }
+  const minBodyH = MIN_SIZE.height - TITLE_BAR_HEIGHT
+  if (bodyH < minBodyH) {
+    bodyH = minBodyH
+    bodyW = bodyH * aspect
+  }
+  return {
+    width: Math.round(bodyW),
+    height: Math.round(bodyH + TITLE_BAR_HEIGHT)
+  }
+}
 
 interface Rect {
   x: number
@@ -143,6 +217,7 @@ export default function WindowWorkspace(): JSX.Element {
   const focusWindow = useAppStore((s) => s.focusWindow)
   const assignWindow = useAppStore((s) => s.assignWindow)
   const clearAssignment = useAppStore((s) => s.clearAssignment)
+  const replaceAll = useAppStore((s) => s.replaceAll)
   const presentation = useAppStore((s) => s.presentation)
   const setPresentation = useAppStore((s) => s.setPresentation)
 
@@ -261,6 +336,17 @@ export default function WindowWorkspace(): JSX.Element {
     }
   }, [setPresentation])
 
+  const resetCanvas = useCallback((): void => {
+    // Confirm only when there's something to lose. replaceAll([]) also
+    // resets the nextId/topZ counters back to a fresh-canvas state.
+    if (windowsRef.current.length > 0) {
+      const ok = window.confirm('Reset canvas? This will close all windows.')
+      if (!ok) return
+    }
+    replaceAll([])
+    canvasRef.current?.scrollTo({ top: 0 })
+  }, [replaceAll])
+
   const exitPresentation = useCallback(async () => {
     setPresentation(false)
     if (document.fullscreenElement) {
@@ -271,6 +357,34 @@ export default function WindowWorkspace(): JSX.Element {
       }
     }
   }, [setPresentation])
+
+  // Resize a freshly-created window to match its media's aspect ratio so
+  // MediaPane has no letterbox to draw. Runs after addWindow so the user
+  // sees the default-sized window for a beat, then it snaps to fit when
+  // the metadata fetch returns. Reanchors so the same canvas point stays
+  // near the title bar — without this, growing a window from 560 wide to
+  // ~900 wide would shift it visibly to the right of where it dropped.
+  const fitWindowToMedia = useCallback(
+    async (id: string, payload: PaneAssignment, anchorX: number, anchorY: number) => {
+      if (payload.mediaKind !== 'image' && payload.mediaKind !== 'video') return
+      try {
+        const url = await window.api.mega.getStreamUrl(payload.megaNodeId)
+        const dims =
+          payload.mediaKind === 'image' ? await probeImageSize(url) : await probeVideoSize(url)
+        if (!dims || !dims.w || !dims.h) return
+        const size = sizeFromMedia(dims.w, dims.h, canvasWidthRef.current)
+        updateWindow(id, {
+          width: size.width,
+          height: size.height,
+          x: Math.max(0, Math.round(anchorX - size.width / 2)),
+          y: Math.max(0, Math.round(anchorY - 40))
+        })
+      } catch (err) {
+        window.api.log.error('fit-to-media failed', { err: String(err) })
+      }
+    },
+    [updateWindow]
+  )
 
   // Drop onto empty canvas creates a new window at the cursor. clientY is
   // viewport-relative, so we add scrollTop to land in canvas space — the
@@ -291,7 +405,12 @@ export default function WindowWorkspace(): JSX.Element {
     const y = rect ? e.clientY - rect.top + scrollTop - 40 : undefined
     try {
       const payload = JSON.parse(raw) as PaneAssignment
-      addWindow(payload, x != null && y != null ? { x, y } : undefined)
+      const id = addWindow(payload, x != null && y != null ? { x, y } : undefined)
+      if (rect) {
+        const anchorX = e.clientX - rect.left
+        const anchorY = e.clientY - rect.top + scrollTop
+        void fitWindowToMedia(id, payload, anchorX, anchorY)
+      }
     } catch (err) {
       window.api.log.error('workspace drop: bad payload', { err: String(err) })
     }
@@ -328,6 +447,13 @@ export default function WindowWorkspace(): JSX.Element {
             drag the title bar to move · drag any edge to resize · scroll down
             for more canvas · drop files anywhere
           </span>
+          <button
+            className={`${styles.btn} ${styles.btnDanger}`}
+            onClick={resetCanvas}
+            title="Close all windows and start fresh"
+          >
+            reset canvas
+          </button>
         </div>
       )}
       <div
@@ -472,6 +598,9 @@ export default function WindowWorkspace(): JSX.Element {
                     <MediaPane
                       assignment={w.assignment}
                       onAssign={(a) => assignWindow(w.id, a)}
+                      loopA={w.loopA ?? null}
+                      loopB={w.loopB ?? null}
+                      onLoopChange={(patch) => updateWindow(w.id, patch)}
                     />
                   </div>
                 </div>

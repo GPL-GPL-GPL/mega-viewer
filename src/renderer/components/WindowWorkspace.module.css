@@ -29,6 +29,17 @@
   background: var(--color-bg-3);
 }
 
+.btnDanger {
+  margin-left: auto;
+  color: var(--color-text-muted);
+}
+
+.btnDanger:hover {
+  border-color: var(--color-danger);
+  background: var(--color-bg-3);
+  color: var(--color-danger);
+}
+
 .hint {
   color: var(--color-text-dim);
   font-size: 11px;

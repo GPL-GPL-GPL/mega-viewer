@@ -68,6 +68,11 @@ export interface PaneAssignment {
 }
 
 // A draggable/resizable window. Free-positioned inside the workspace.
+//
+// loopA/loopB: A/B loop points in seconds for video assignments. Owned
+// by the window (not the file) so the same video on the canvas twice can
+// loop differently. Persisted as part of the layout so saved canvases
+// preserve the user's loop authoring.
 export interface WindowDescriptor {
   id: string
   x: number
@@ -76,6 +81,8 @@ export interface WindowDescriptor {
   height: number
   zIndex: number
   assignment?: PaneAssignment
+  loopA?: number | null
+  loopB?: number | null
 }
 
 export interface Layout {
@@ -107,6 +114,13 @@ export interface Api {
   tags: {
     list: () => Promise<TagMap>
     set: (nodeId: string, tag: FileTag | null) => Promise<void>
+  }
+  // Video duration probe cache, keyed by Mega nodeId, value in seconds.
+  // Only successfully-probed durations are persisted; failures retry on
+  // a future session.
+  durations: {
+    list: () => Promise<Record<string, number>>
+    set: (nodeId: string, duration: number) => Promise<void>
   }
   log: {
     error: (msg: string, meta?: Record<string, unknown>) => void

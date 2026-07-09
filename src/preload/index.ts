@@ -45,6 +45,11 @@ const api: Api = {
     set: (nodeId: string, tag: FileTag | null): Promise<void> =>
       ipcRenderer.invoke('tags:set', nodeId, tag)
   },
+  durations: {
+    list: (): Promise<Record<string, number>> => ipcRenderer.invoke('durations:list'),
+    set: (nodeId: string, duration: number): Promise<void> =>
+      ipcRenderer.invoke('durations:set', nodeId, duration)
+  },
   log: {
     error: (msg: string, meta?: Record<string, unknown>): void => {
       ipcRenderer.send('log:error', msg, meta)
