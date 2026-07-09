@@ -15,6 +15,15 @@ npm run typecheck   # both node and web tsconfigs
 npm run build       # must succeed before `npm run start` reflects changes
 ```
 
+## Packaging
+
+- `npm run dist:win` → `dist/Mega Viewer Setup <ver>.exe` (NSIS installer) and
+  `dist/Mega Viewer <ver>.exe` (portable, single file).
+- `"signAndEditExecutable": false` in the win build config is load-bearing: it
+  skips the winCodeSign helper whose macOS symlinks fail to extract on Windows
+  without admin/Developer Mode. Cost is the stock Electron icon — do not remove
+  it unless code signing is actually set up.
+
 ## Layout
 
 - `src/main/` — MEGA API client, auth, HTTP stream proxy for media, IPC handlers, JSON stores
